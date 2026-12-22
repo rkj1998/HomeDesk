@@ -1,12 +1,18 @@
 <#
 .SYNOPSIS
-  Bootstraps and launches the HomeDesk HTTPS/WebRTC server on Windows.
+  Bootstraps and launches the HomeDesk GUI Control Panel (or headless server).
 
 .PARAMETER InstallDeps
   Force reinstalling Python dependencies from requirements.txt into venv.
+
+.PARAMETER Headless
+  Run the CLI-only server workflow in the foreground (also supported as --headless).
 #>
 param(
-    [switch]$InstallDeps
+    [switch]$InstallDeps,
+    [switch]$Headless,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,13 +20,17 @@ $ErrorActionPreference = "Stop"
 # Ensure we run from the repository root (script directory).
 Set-Location -LiteralPath $PSScriptRoot
 
+$runHeadless = [bool]$Headless -or ($null -ne $ExtraArgs -and ($ExtraArgs -contains "--headless"))
+
 $venvDir = Join-Path $PSScriptRoot "venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
+$venvPythonw = Join-Path $venvDir "Scripts\pythonw.exe"
 $venvPip = Join-Path $venvDir "Scripts\pip.exe"
 $requirementsPath = Join-Path $PSScriptRoot "requirements.txt"
 $configExamplePath = Join-Path $PSScriptRoot "config.example.json"
 $configLocalPath = Join-Path $PSScriptRoot "config.local.json"
 $genCertScript = Join-Path $PSScriptRoot "scripts\gen_cert.py"
+$launcherScript = Join-Path $PSScriptRoot "launcher.py"
 $serverScript = Join-Path $PSScriptRoot "server.py"
 
 $needDeps = [bool]$InstallDeps
@@ -44,6 +54,21 @@ if ($needDeps) {
         Write-Error "Failed to install dependencies (exit code $LASTEXITCODE)."
         exit $LASTEXITCODE
     }
+}
+
+# Default mode: launch the desktop GUI & system tray control panel detached.
+if (-not $runHeadless) {
+    if (-not (Test-Path -LiteralPath $venvPythonw)) {
+        Write-Error "Missing $venvPythonw. Recreate .\venv or run with --headless."
+        exit 1
+    }
+    if (-not (Test-Path -LiteralPath $launcherScript)) {
+        Write-Error "Missing $launcherScript."
+        exit 1
+    }
+    Write-Host "[HomeDesk] Launching Control Panel GUI ..." -ForegroundColor Cyan
+    Start-Process -FilePath $venvPythonw -ArgumentList "`"$launcherScript`"" -WorkingDirectory $PSScriptRoot
+    exit 0
 }
 
 # 3. Ensure config.local.json exists with a randomly generated PIN.

@@ -8,22 +8,43 @@ Local-network remote desktop server for Windows built on Python, `aiohttp`, WebS
 - **`capture.py`**: Desktop screen capture (`ScreenVideoTrack`) powered by `dxcam` with configurable FPS and resolution profiles.
 - **`input_win.py`**: DPI-aware Win32 `SendInput` mouse, keyboard, hotkey combo, and clipboard injection helpers (`WinInputInjector`).
 - **`web/`**: Full-bleed dark web client (`index.html`, `styles.css`, `app.js`) with PIN modal, touch gestures for iPad/phone, collapsible floating toolbar, soft keyboard forwarding, clipboard sync, and live stats HUD.
-- **`start_homedesk.ps1`**: One-command Windows PowerShell launcher that prepares `venv`, generates `config.local.json` with a random PIN, creates the TLS certificate if missing, prints LAN URLs, and starts `server.py`.
+- **`launcher.py`**: Dark-mode `customtkinter` GUI control panel and `pystray` system tray app with network interface picker, PIN management, live QR code pairing, automatic TLS cert sync, and collapsible live server log pane.
+- **`HomeDesk.vbs`**: Silent double-click launcher that starts the GUI control panel without a console window (bootstraps `venv` via `start_homedesk.ps1` on first run).
+- **`start_homedesk.ps1`**: PowerShell launcher that prepares `venv` and dependencies, opens the GUI control panel by default, or runs the CLI-only server with `--headless` / `-Headless`.
 - **`scripts/gen_cert.py`**: Generates a self-signed RSA-2048 TLS certificate and private key (`certs/homedesk.pem`, `certs/homedesk.key`) with SAN entries for `localhost`, `127.0.0.1`, detected local IPv4 addresses, and any extra `--ip` arguments.
 - **`config.example.json`**: Tracked configuration template. Copy to `config.local.json` (gitignored) for your local settings.
 
-## Quick Start (Windows / PowerShell)
+## Quick Start (Windows GUI & System Tray)
 
-Run the launcher from the repository root:
+1. Double-click **`HomeDesk.vbs`** in the repository folder (no console window), or run:
+
+   ```powershell
+   .\start_homedesk.ps1
+   ```
+
+   On first run, `start_homedesk.ps1` creates `.\venv` and installs `requirements.txt` (pass `-InstallDeps` anytime to reinstall dependencies).
+
+2. In the **HomeDesk Control Panel**:
+   - Choose your network adapter (e.g., `Wi-Fi`, `Ethernet`, or `All Interfaces (0.0.0.0)`) and port, then click **Start**.
+   - HomeDesk automatically initializes `config.local.json` with a random PIN if missing, and generates/updates the TLS certificate SANs to match the selected IP.
+   - Scan the **QR code** with your iPad or phone (or click **Copy URL**), then enter the **PIN** (masked by default; use **Show**, **Copy PIN**, or **Regenerate**).
+   - Closing the window hides HomeDesk to the **system tray** (green dot when running, gray when stopped). Use the tray menu to reopen the control panel, start/stop the server, copy the URL, or **Quit** cleanly.
+   - Click **Show Logs** to inspect live `server.py` output and launcher events.
+
+## Headless / CLI Mode
+
+To run the server directly in the foreground without the GUI or tray icon:
 
 ```powershell
-.\start_homedesk.ps1
+.\start_homedesk.ps1 --headless
 ```
 
-On first run, `start_homedesk.ps1` will:
+(PowerShell switch syntax `.\start_homedesk.ps1 -Headless` is also supported.)
 
-1. Create `.\venv` and install `requirements.txt` (pass `-InstallDeps` anytime to reinstall dependencies).
-2. Copy `config.example.json` to `config.local.json` and generate a random 8-character hex PIN (printed once in the console).
+In headless mode, `start_homedesk.ps1` will:
+
+1. Ensure `.\venv` and `requirements.txt` are ready.
+2. Copy `config.example.json` to `config.local.json` and generate a random 8-character hex PIN (printed once in the console) if missing.
 3. Run `scripts/gen_cert.py` if the TLS certificate/key referenced in `config.local.json` are missing.
 4. Print your LAN URL(s) (`https://<LAN_IP>:8443`) and start `server.py`.
 

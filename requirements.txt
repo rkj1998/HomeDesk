@@ -5,3 +5,7 @@ cryptography
 av
 numpy
 pillow
+customtkinter
+pystray
+qrcode
+psutil
