@@ -27,6 +27,8 @@ from input_win import (
     MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK,
     MOUSEEVENTF_WHEEL,
+    MODIFIER_CODES,
+    CODE_TO_SCANCODE,
     WHEEL_DELTA,
     WinInputInjector,
 )
@@ -236,6 +238,72 @@ class TestWinInputInjector(unittest.TestCase):
             self.assertEqual(res, {"type": "clipboard", "text": "world"})
 
         self.assertIsNone(self.injector.handle_event({"type": "unknown_event"}))
+
+    def test_duplicate_modifier_keydown_deduplicated(self) -> None:
+        self.assertEqual(self.injector.key_event("ControlLeft", True), 1)
+        self.assertEqual(self.injector.key_event("ControlLeft", True), 0)
+        self.assertEqual(len(self.sender.events), 1)
+
+        # Releasing allows pressing again.
+        self.assertEqual(self.injector.key_event("ControlLeft", False), 1)
+        self.assertEqual(self.injector.key_event("ControlLeft", True), 1)
+        self.assertEqual(len(self.sender.events), 3)
+
+        # Non-modifier key repeat is still sent.
+        self.assertEqual(self.injector.key_event("KeyA", True), 1)
+        self.assertEqual(self.injector.key_event("KeyA", True), 1)
+        self.assertEqual(len(self.sender.events), 5)
+
+    def test_release_all_releases_held_keys_buttons_and_all_modifiers(self) -> None:
+        self.injector.key_event("KeyA", True)
+        self.injector.key_event("ShiftLeft", True)
+        self.injector.mouse_button("left", True)
+        self.injector.mouse_button("right", True)
+        self.sender.calls.clear()
+
+        sent = self.injector.release_all()
+        # KeyA + 8 modifiers + left button + right button = 11 events
+        self.assertEqual(sent, 11)
+        events = self.sender.events
+        self.assertEqual(len(events), 11)
+
+        kb_events = [e for e in events if e.type == INPUT_KEYBOARD]
+        mouse_events = [e for e in events if e.type == INPUT_MOUSE]
+
+        self.assertEqual(len(kb_events), 9)
+        for ev in kb_events:
+            self.assertTrue(ev.ki.dwFlags & KEYEVENTF_KEYUP)
+
+        released_keys = {
+            (ev.ki.wScan, bool(ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY))
+            for ev in kb_events
+        }
+        expected_keys = {CODE_TO_SCANCODE["KeyA"]} | {
+            CODE_TO_SCANCODE[code] for code in MODIFIER_CODES
+        }
+        self.assertEqual(released_keys, expected_keys)
+
+        mouse_flags = {ev.mi.dwFlags for ev in mouse_events}
+        self.assertEqual(mouse_flags, {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP})
+
+        # Tracked state must be cleared: a second release_all only sends the 8 modifiers.
+        self.sender.calls.clear()
+        sent_second = self.injector.release_all()
+        self.assertEqual(sent_second, len(MODIFIER_CODES))
+        self.assertEqual(len(self.sender.events), len(MODIFIER_CODES))
+        self.assertEqual(self.injector._pressed_keys, set())
+        self.assertEqual(self.injector._pressed_buttons, set())
+
+    def test_handle_event_release_all_returns_ack(self) -> None:
+        self.injector.key_event("AltLeft", True)
+        self.sender.calls.clear()
+
+        res = self.injector.handle_event({"type": "release_all"})
+        self.assertEqual(res, {"type": "release_all_ack", "ok": True})
+        self.assertEqual(len(self.sender.events), len(MODIFIER_CODES))
+        for ev in self.sender.events:
+            self.assertEqual(ev.type, INPUT_KEYBOARD)
+            self.assertTrue(ev.ki.dwFlags & KEYEVENTF_KEYUP)
 
 
 if __name__ == "__main__":

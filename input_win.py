@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+import threading
 from typing import Any, Callable
 
 logger = logging.getLogger("homedesk.input")
@@ -251,6 +252,17 @@ _BUTTON_NAMES: dict[str, int] = {
     "right": 2,
 }
 
+MODIFIER_CODES: tuple[str, ...] = (
+    "ShiftLeft",
+    "ShiftRight",
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "MetaLeft",
+    "MetaRight",
+)
+
 
 def _default_send_input() -> Callable[[int, Any, int], int]:
     """Return ctypes.windll.user32.SendInput on Windows, else a no-op stub."""
@@ -320,6 +332,9 @@ class WinInputInjector:
         send_input_fn: Callable[[int, Any, int], int] | None = None,
     ) -> None:
         self._send_input_fn = send_input_fn if send_input_fn is not None else _default_send_input()
+        self._state_lock = threading.Lock()
+        self._pressed_keys: set[str] = set()
+        self._pressed_buttons: set[int] = set()
 
     def _send(self, inputs: list[INPUT]) -> int:
         if not inputs:
@@ -355,6 +370,11 @@ class WinInputInjector:
             return 0
 
         down_flag, up_flag = _BUTTON_FLAGS[btn_idx]
+        with self._state_lock:
+            if down:
+                self._pressed_buttons.add(btn_idx)
+            else:
+                self._pressed_buttons.discard(btn_idx)
         inp = INPUT(type=INPUT_MOUSE)
         inp.mi = MOUSEINPUT(
             dx=0,
@@ -421,10 +441,51 @@ class WinInputInjector:
 
     def key_event(self, code: str, down: bool) -> int:
         """Send a single key down/up using Windows Set-1 hardware scancodes."""
+        with self._state_lock:
+            if down:
+                if code in MODIFIER_CODES and code in self._pressed_keys:
+                    return 0
+                if code in CODE_TO_SCANCODE:
+                    self._pressed_keys.add(code)
+            else:
+                self._pressed_keys.discard(code)
         inp = self._make_key_input(code, down)
         if inp is None:
             return 0
         return self._send([inp])
+
+    def release_all(self) -> int:
+        """Release all tracked keys/buttons and unconditionally release all modifiers."""
+        with self._state_lock:
+            pressed_keys = set(self._pressed_keys)
+            pressed_buttons = set(self._pressed_buttons)
+            self._pressed_keys.clear()
+            self._pressed_buttons.clear()
+
+        events: list[INPUT] = []
+        # Release non-modifier held keys first, then unconditionally release all modifiers.
+        for code in sorted(pressed_keys - set(MODIFIER_CODES)):
+            inp = self._make_key_input(code, False)
+            if inp is not None:
+                events.append(inp)
+        for code in MODIFIER_CODES:
+            inp = self._make_key_input(code, False)
+            if inp is not None:
+                events.append(inp)
+        for btn_idx in sorted(pressed_buttons):
+            flags = _BUTTON_FLAGS.get(btn_idx)
+            if flags is not None:
+                inp = INPUT(type=INPUT_MOUSE)
+                inp.mi = MOUSEINPUT(
+                    dx=0,
+                    dy=0,
+                    mouseData=0,
+                    dwFlags=flags[1],
+                    time=0,
+                    dwExtraInfo=0,
+                )
+                events.append(inp)
+        return self._send(events)
 
     def type_text(self, text: str) -> int:
         """Type Unicode text via KEYEVENTF_UNICODE (soft-keyboard fallback)."""
@@ -611,6 +672,10 @@ class WinInputInjector:
 
         if event_type == "clipboard_get":
             return {"type": "clipboard", "text": self.get_clipboard()}
+
+        if event_type == "release_all":
+            self.release_all()
+            return {"type": "release_all_ack", "ok": True}
 
         logger.debug("Ignoring unknown input event type: %r", event_type)
         return None

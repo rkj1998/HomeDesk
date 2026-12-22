@@ -1,6 +1,23 @@
 (() => {
   const SESSION_PIN_KEY = "homedesk_pin";
   const TOOLBAR_COLLAPSED_KEY = "homedesk_toolbar_collapsed";
+  const FIT_MODE_KEY = "homedesk_fit_mode";
+  const FIT_MODES = ["contain", "cover", "fill"];
+  const FIT_MODE_LABELS = {
+    contain: "Fit",
+    cover: "Fill",
+    fill: "Stretch",
+  };
+  const MODIFIER_KEY_CODES = new Set([
+    "ShiftLeft",
+    "ShiftRight",
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "MetaLeft",
+    "MetaRight",
+  ]);
 
   // DOM elements
   const viewport = document.getElementById("viewport");
@@ -13,6 +30,7 @@
 
   const fullscreenBtn = document.getElementById("fullscreen-btn");
   const zoomBtn = document.getElementById("zoom-btn");
+  const fitBtn = document.getElementById("fit-btn");
   const qualitySelect = document.getElementById("quality-select");
   const keyboardBtn = document.getElementById("keyboard-btn");
   const dragBtn = document.getElementById("drag-btn");
@@ -71,6 +89,8 @@
   let zoom = 1;
   let panX = 0;
   let panY = 0;
+  let fitMode = "contain";
+  const pressedKeys = new Set();
 
   // Map special keys from soft keyboard to KeyboardEvent.code values
   const SOFT_KEY_CODE_MAP = {
@@ -162,6 +182,17 @@
     } catch {
       // Ignore storage errors.
     }
+
+    try {
+      const savedFit = localStorage.getItem(FIT_MODE_KEY);
+      if (savedFit && FIT_MODES.includes(savedFit)) {
+        setFitMode(savedFit, { announce: false });
+      } else {
+        setFitMode("contain", { announce: false });
+      }
+    } catch {
+      setFitMode("contain", { announce: false });
+    }
   }
 
   function savePinPreference(pin) {
@@ -186,12 +217,43 @@
     }
   }
 
+  function setFitMode(mode, { announce = true } = {}) {
+    const nextMode = FIT_MODES.includes(mode) ? mode : "contain";
+    fitMode = nextMode;
+    remoteVideo.classList.remove("fit-contain", "fit-cover", "fit-fill");
+    remoteVideo.classList.add(`fit-${nextMode}`);
+    if (fitBtn) {
+      const label = FIT_MODE_LABELS[nextMode] || "Fit";
+      fitBtn.textContent = label;
+      fitBtn.classList.toggle("active", nextMode !== "contain");
+    }
+    try {
+      localStorage.setItem(FIT_MODE_KEY, nextMode);
+    } catch {
+      // Ignore storage errors.
+    }
+    if (announce) {
+      showToast(`Display: ${FIT_MODE_LABELS[nextMode] || nextMode}`);
+    }
+  }
+
   function sendInput(payload) {
     if (inputChannel && inputChannel.readyState === "open") {
       inputChannel.send(JSON.stringify(payload));
       return true;
     }
     return false;
+  }
+
+  function releaseAllRemoteKeys() {
+    pressedKeys.clear();
+    if (inputChannel && inputChannel.readyState === "open") {
+      try {
+        inputChannel.send(JSON.stringify({ type: "release_all" }));
+      } catch {
+        // Ignore send errors during disconnect/teardown.
+      }
+    }
   }
 
   function sendJson(payload) {
@@ -232,7 +294,24 @@
     let offsetX;
     let offsetY;
 
-    if (videoAspect > elemAspect) {
+    if (fitMode === "fill") {
+      renderWidth = rect.width;
+      renderHeight = rect.height;
+      offsetX = 0;
+      offsetY = 0;
+    } else if (fitMode === "cover") {
+      if (videoAspect > elemAspect) {
+        renderHeight = rect.height;
+        renderWidth = rect.height * videoAspect;
+        offsetX = (rect.width - renderWidth) / 2;
+        offsetY = 0;
+      } else {
+        renderWidth = rect.width;
+        renderHeight = rect.width / videoAspect;
+        offsetX = 0;
+        offsetY = (rect.height - renderHeight) / 2;
+      }
+    } else if (videoAspect > elemAspect) {
       renderWidth = rect.width;
       renderHeight = rect.width / videoAspect;
       offsetX = 0;
@@ -434,6 +513,7 @@
     stopStatsPolling();
     clearLongPressTimer();
     releaseDragHoldIfNeeded();
+    releaseAllRemoteKeys();
     resetZoom();
     activeTouches.clear();
     gestureState = null;
@@ -942,6 +1022,10 @@
       return;
     }
 
+    if (document.activeElement && document.activeElement !== document.body && document.activeElement !== softKeyboardInput) {
+      document.activeElement.blur();
+    }
+
     const coords = getNormalizedCoords(event.clientX, event.clientY);
     if (!coords) return;
     remoteVideo.setPointerCapture?.(event.pointerId);
@@ -1019,18 +1103,43 @@
       return;
     }
     if (event.code) {
+      if (event.repeat && MODIFIER_KEY_CODES.has(event.code)) {
+        event.preventDefault();
+        return;
+      }
+      pressedKeys.add(event.code);
       sendInput({ type: "key", code: event.code, down: true });
       event.preventDefault();
     }
   });
 
   window.addEventListener("keyup", (event) => {
+    if (!event.code) {
+      return;
+    }
+    const wasPressed = pressedKeys.has(event.code);
+    if (wasPressed) {
+      pressedKeys.delete(event.code);
+      if (inputChannel && inputChannel.readyState === "open") {
+        sendInput({ type: "key", code: event.code, down: false });
+      }
+      event.preventDefault();
+      return;
+    }
     if (isFormControlFocused() || !inputChannel || inputChannel.readyState !== "open") {
       return;
     }
-    if (event.code) {
-      sendInput({ type: "key", code: event.code, down: false });
-      event.preventDefault();
+    sendInput({ type: "key", code: event.code, down: false });
+    event.preventDefault();
+  });
+
+  window.addEventListener("blur", () => {
+    releaseAllRemoteKeys();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      releaseAllRemoteKeys();
     }
   });
 
@@ -1078,9 +1187,11 @@
   // Floating toolbar handlers
   toolbarToggle.addEventListener("click", () => {
     setToolbarCollapsed(!toolbarWrap.classList.contains("collapsed"));
+    toolbarToggle.blur();
   });
 
   fullscreenBtn.addEventListener("click", async () => {
+    fullscreenBtn.blur();
     const doc = document;
     const isFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
     try {
@@ -1109,6 +1220,8 @@
     const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
     fullscreenBtn.classList.toggle("active", isFs);
     fullscreenBtn.textContent = isFs ? "Exit Full" : "Fullscreen";
+    releaseAllRemoteKeys();
+    handleViewportResize();
   };
   document.addEventListener("fullscreenchange", syncFullscreenButton);
   document.addEventListener("webkitfullscreenchange", syncFullscreenButton);
@@ -1120,7 +1233,17 @@
       const rect = viewport.getBoundingClientRect();
       setZoomAtPoint(2, rect.left + rect.width / 2, rect.top + rect.height / 2);
     }
+    zoomBtn.blur();
   });
+
+  if (fitBtn) {
+    fitBtn.addEventListener("click", () => {
+      const idx = FIT_MODES.indexOf(fitMode);
+      const nextMode = FIT_MODES[(idx + 1) % FIT_MODES.length];
+      setFitMode(nextMode);
+      fitBtn.blur();
+    });
+  }
 
   const handleViewportResize = () => {
     if (zoom > ZOOM_ACTIVE_EPS) {
@@ -1132,6 +1255,7 @@
 
   qualitySelect.addEventListener("change", () => {
     sendSelectedQuality();
+    qualitySelect.blur();
   });
 
   keyboardBtn.addEventListener("click", () => {
@@ -1149,6 +1273,7 @@
     }
     dragBtn.classList.toggle("active", dragMode);
     showToast(dragMode ? "Touch Drag mode ON" : "Touch Drag mode OFF", dragMode ? "ok" : "");
+    dragBtn.blur();
   });
 
   cadBtn.addEventListener("click", () => {
@@ -1157,9 +1282,11 @@
     } else {
       showToast("Not connected", "error");
     }
+    cadBtn.blur();
   });
 
   clipboardBtn.addEventListener("click", async () => {
+    clipboardBtn.blur();
     if (!inputChannel || inputChannel.readyState !== "open") {
       showToast("Not connected", "error");
       return;
@@ -1185,9 +1312,11 @@
     hudBtn.classList.toggle("active", hudVisible);
     const modalOpen = !loginModal.classList.contains("hidden");
     hud.classList.toggle("hidden", !hudVisible || modalOpen);
+    hudBtn.blur();
   });
 
   reconnectBtn.addEventListener("click", () => {
+    reconnectBtn.blur();
     const pin = activePin || pinInput.value.trim();
     if (!pin) {
       showLoginModal("Enter your PIN to reconnect.");
@@ -1199,6 +1328,7 @@
   });
 
   disconnectBtn.addEventListener("click", () => {
+    disconnectBtn.blur();
     disconnect({ statusText: "Disconnected", openModal: true });
     showToast("Disconnected");
   });

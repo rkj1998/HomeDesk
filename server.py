@@ -103,12 +103,24 @@ async def _wait_for_ice_gathering(
         logger.warning("ICE gathering timed out after %.1fs; proceeding with gathered candidates", timeout)
 
 
+def _release_all_input(injector: WinInputInjector | None) -> None:
+    """Release all stuck remote keys/buttons if an injector is available."""
+    if injector is None:
+        return
+    try:
+        injector.release_all()
+    except Exception as exc:
+        logger.warning("Failed to release remote input state: %s", exc)
+
+
 async def _close_peer_connection(
     pc: RTCPeerConnection | None,
     track: ScreenVideoTrack | None,
     pcs: dict[RTCPeerConnection, ScreenVideoTrack | None],
+    injector: WinInputInjector | None = None,
 ) -> None:
-    """Stop a ScreenVideoTrack and close its RTCPeerConnection idempotently."""
+    """Stop a ScreenVideoTrack, release stuck inputs, and close its RTCPeerConnection idempotently."""
+    _release_all_input(injector)
     if track is not None:
         track.stop()
     if pc is not None:
@@ -119,6 +131,7 @@ async def _close_peer_connection(
 
 async def _on_shutdown(app: web.Application) -> None:
     """Close all remaining peer connections cleanly on server shutdown."""
+    _release_all_input(app.get("input_injector"))
     pcs: dict[RTCPeerConnection, ScreenVideoTrack | None] = app.get("pcs", {})
     if not pcs:
         return
@@ -180,6 +193,11 @@ def _attach_input_datachannel(pc: RTCPeerConnection, injector: WinInputInjector 
             logger.debug("Ignoring unexpected DataChannel %r from %s", getattr(channel, "label", None), remote)
             return
         logger.info("Input DataChannel opened from %s", remote)
+
+        @channel.on("close")
+        def on_close() -> None:
+            logger.info("Input DataChannel closed from %s; releasing stuck keys", remote)
+            _release_all_input(injector)
 
         @channel.on("message")
         def on_message(message: Any) -> None:
@@ -271,7 +289,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     def schedule_cleanup(target_pc: RTCPeerConnection, target_track: ScreenVideoTrack) -> None:
-        task = asyncio.create_task(_close_peer_connection(target_pc, target_track, pcs))
+        task = asyncio.create_task(_close_peer_connection(target_pc, target_track, pcs, input_injector))
         cleanup_tasks.add(task)
         task.add_done_callback(cleanup_tasks.discard)
 
@@ -299,7 +317,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
 
                     # Replace any previous peer connection on this WebSocket.
                     if pc is not None or video_track is not None:
-                        await _close_peer_connection(pc, video_track, pcs)
+                        await _close_peer_connection(pc, video_track, pcs, input_injector)
                         pc = None
                         video_track = None
 
@@ -345,7 +363,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
                         await _wait_for_ice_gathering(current_pc)
                     except Exception as exc:
                         logger.error("WebRTC negotiation failed for %s: %s", request.remote, exc)
-                        await _close_peer_connection(current_pc, current_track, pcs)
+                        await _close_peer_connection(current_pc, current_track, pcs, input_injector)
                         if pc is current_pc:
                             pc = None
                             video_track = None
@@ -390,7 +408,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
                 logger.warning("WS error from %s: %s", request.remote, ws.exception())
                 break
     finally:
-        await _close_peer_connection(pc, video_track, pcs)
+        await _close_peer_connection(pc, video_track, pcs, input_injector)
         if cleanup_tasks:
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
