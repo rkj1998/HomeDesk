@@ -7,6 +7,7 @@
 
   let ws = null;
   let pc = null;
+  let inputChannel = null;
   let pendingCandidates = [];
 
   function setStatus(text, state = "") {
@@ -20,8 +21,76 @@
     pinInput.disabled = active;
   }
 
+  function sendInput(payload) {
+    if (inputChannel && inputChannel.readyState === "open") {
+      inputChannel.send(JSON.stringify(payload));
+    }
+  }
+
+  function getNormalizedCoords(clientX, clientY) {
+    const rect = remoteVideo.getBoundingClientRect();
+    const vw = remoteVideo.videoWidth;
+    const vh = remoteVideo.videoHeight;
+    if (!rect.width || !rect.height || !vw || !vh) {
+      return null;
+    }
+
+    const elemAspect = rect.width / rect.height;
+    const videoAspect = vw / vh;
+    let renderWidth;
+    let renderHeight;
+    let offsetX;
+    let offsetY;
+
+    if (videoAspect > elemAspect) {
+      renderWidth = rect.width;
+      renderHeight = rect.width / videoAspect;
+      offsetX = 0;
+      offsetY = (rect.height - renderHeight) / 2;
+    } else {
+      renderHeight = rect.height;
+      renderWidth = rect.height * videoAspect;
+      offsetX = (rect.width - renderWidth) / 2;
+      offsetY = 0;
+    }
+
+    const x = (clientX - rect.left - offsetX) / renderWidth;
+    const y = (clientY - rect.top - offsetY) / renderHeight;
+    return {
+      x: Math.min(1, Math.max(0, x)),
+      y: Math.min(1, Math.max(0, y)),
+    };
+  }
+
+  function normalizeWheelDelta(delta, deltaMode) {
+    if (deltaMode === WheelEvent.DOM_DELTA_LINE) {
+      return delta / 3;
+    }
+    if (deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+      return delta * 3;
+    }
+    // DOM_DELTA_PIXEL (typical mouse notch is ~100px in browsers)
+    return delta / 100;
+  }
+
+  function isTextInputFocused() {
+    const active = document.activeElement;
+    return active === pinInput;
+  }
+
   function cleanupPeer() {
     pendingCandidates = [];
+    if (inputChannel) {
+      try {
+        inputChannel.onopen = null;
+        inputChannel.onclose = null;
+        inputChannel.onmessage = null;
+        inputChannel.close();
+      } catch {
+        // Ignore close errors during teardown.
+      }
+      inputChannel = null;
+    }
     if (pc) {
       try {
         pc.onicecandidate = null;
@@ -78,6 +147,13 @@
     setStatus("Negotiating…", "connecting");
 
     pc = new RTCPeerConnection({ iceServers: [] });
+    inputChannel = pc.createDataChannel("input", { ordered: true });
+    inputChannel.onopen = () => {
+      console.info("Input DataChannel open");
+    };
+    inputChannel.onclose = () => {
+      console.info("Input DataChannel closed");
+    };
     pc.addTransceiver("video", { direction: "recvonly" });
 
     pc.ontrack = (event) => {
@@ -237,6 +313,71 @@
       disconnect();
     } else {
       connect();
+    }
+  });
+
+  remoteVideo.addEventListener("pointermove", (event) => {
+    const coords = getNormalizedCoords(event.clientX, event.clientY);
+    if (!coords) return;
+    sendInput({ type: "move", x: coords.x, y: coords.y });
+  });
+
+  remoteVideo.addEventListener("pointerdown", (event) => {
+    const coords = getNormalizedCoords(event.clientX, event.clientY);
+    if (!coords) return;
+    remoteVideo.setPointerCapture?.(event.pointerId);
+    sendInput({
+      type: "mouse",
+      x: coords.x,
+      y: coords.y,
+      button: event.button,
+      down: true,
+    });
+    event.preventDefault();
+  });
+
+  remoteVideo.addEventListener("pointerup", (event) => {
+    const coords = getNormalizedCoords(event.clientX, event.clientY);
+    if (!coords) return;
+    sendInput({
+      type: "mouse",
+      x: coords.x,
+      y: coords.y,
+      button: event.button,
+      down: false,
+    });
+    event.preventDefault();
+  });
+
+  remoteVideo.addEventListener("wheel", (event) => {
+    if (!inputChannel || inputChannel.readyState !== "open") return;
+    const dx = normalizeWheelDelta(event.deltaX, event.deltaMode);
+    const dy = -normalizeWheelDelta(event.deltaY, event.deltaMode);
+    sendInput({ type: "wheel", dx, dy });
+    event.preventDefault();
+  }, { passive: false });
+
+  remoteVideo.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (isTextInputFocused() || !inputChannel || inputChannel.readyState !== "open") {
+      return;
+    }
+    if (event.code) {
+      sendInput({ type: "key", code: event.code, down: true });
+      event.preventDefault();
+    }
+  });
+
+  window.addEventListener("keyup", (event) => {
+    if (isTextInputFocused() || !inputChannel || inputChannel.readyState !== "open") {
+      return;
+    }
+    if (event.code) {
+      sendInput({ type: "key", code: event.code, down: false });
+      event.preventDefault();
     }
   });
 

@@ -16,6 +16,7 @@ from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.sdp import candidate_from_sdp
 
 from capture import ScreenVideoTrack
+from input_win import WinInputInjector
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -170,10 +171,57 @@ async def _handle_ice_candidate(pc: RTCPeerConnection | None, payload: dict[str,
     await pc.addIceCandidate(candidate)
 
 
+def _attach_input_datachannel(pc: RTCPeerConnection, injector: WinInputInjector | None, remote: Any) -> None:
+    """Attach a listener for the 'input' WebRTC DataChannel."""
+
+    @pc.on("datachannel")
+    def on_datachannel(channel: Any) -> None:
+        if getattr(channel, "label", None) != "input":
+            logger.debug("Ignoring unexpected DataChannel %r from %s", getattr(channel, "label", None), remote)
+            return
+        logger.info("Input DataChannel opened from %s", remote)
+
+        @channel.on("message")
+        def on_message(message: Any) -> None:
+            if injector is None:
+                return
+            if isinstance(message, bytes):
+                try:
+                    raw = message.decode("utf-8")
+                except UnicodeDecodeError:
+                    return
+            elif isinstance(message, str):
+                raw = message
+            else:
+                return
+
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.debug("Ignoring invalid JSON on input DataChannel from %s", remote)
+                return
+
+            if not isinstance(payload, dict):
+                return
+
+            try:
+                response = injector.handle_event(payload)
+            except Exception as exc:
+                logger.warning("Error handling input event from %s: %s", remote, exc)
+                return
+
+            if response is not None and getattr(channel, "readyState", None) == "open":
+                try:
+                    channel.send(json.dumps(response))
+                except Exception as exc:
+                    logger.warning("Failed to send DataChannel response to %s: %s", remote, exc)
+
+
 async def handle_ws(request: web.Request) -> web.StreamResponse:
     expected_pin = str(request.app["pin"])
     config: dict[str, Any] = request.app["config"]
     pcs: dict[RTCPeerConnection, ScreenVideoTrack | None] = request.app["pcs"]
+    input_injector: WinInputInjector | None = request.app.get("input_injector")
 
     # If ?pin=... query param is supplied, reject immediately with HTTP 401 on mismatch.
     if "pin" in request.query:
@@ -287,6 +335,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
                             schedule_cleanup(current_pc, current_track)
 
                     current_pc.addTrack(current_track)
+                    _attach_input_datachannel(current_pc, input_injector, request.remote)
                     try:
                         await current_pc.setRemoteDescription(
                             RTCSessionDescription(sdp=sdp, type=sdp_type)
@@ -357,6 +406,11 @@ def create_app(config: dict[str, Any]) -> web.Application:
     app["config"] = config
     app["pin"] = pin
     app["pcs"] = {}
+    try:
+        app["input_injector"] = WinInputInjector()
+    except Exception as exc:
+        logger.warning("Failed to initialize WinInputInjector: %s", exc)
+        app["input_injector"] = None
     app.on_shutdown.append(_on_shutdown)
 
     app.router.add_get("/", handle_index)
