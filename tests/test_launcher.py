@@ -83,6 +83,33 @@ class TestLauncherHelpers(unittest.TestCase):
             self.assertTrue(regen3)
             self.assertTrue(launcher.cert_covers_ip(cert_path, "198.51.100.42"))
 
+    def test_validate_pin(self) -> None:
+        invalid_pins = [
+            "",
+            "123",
+            "a" * 33,
+            "good pin",
+            "pin\twith\ttab",
+            "pin\nnewline",
+            "bad\x00pin",
+            "café",
+        ]
+        for pin in invalid_pins:
+            ok, msg = launcher.validate_pin(pin)
+            self.assertFalse(ok, f"Expected PIN {pin!r} to be rejected")
+            self.assertTrue(msg, f"Expected error message for PIN {pin!r}")
+
+        valid_pins = [
+            "1234",
+            "ABCD1234",
+            "My-Desk_2026!",
+            "x" * 32,
+        ]
+        for pin in valid_pins:
+            ok, msg = launcher.validate_pin(pin)
+            self.assertTrue(ok, f"Expected PIN {pin!r} to be accepted, got: {msg}")
+            self.assertEqual(msg, "")
+
     def test_generate_qr_image_and_tray_icon(self) -> None:
         qr = launcher.generate_qr_image("https://192.168.1.10:8443", size=180)
         self.assertIsInstance(qr, Image.Image)
@@ -121,6 +148,42 @@ class TestLauncherGUI(unittest.TestCase):
                 app._toggle_logs()
                 app.update_idletasks()
                 self.assertFalse(app._logs_visible)
+            finally:
+                app._quit_app()
+
+    def test_custom_pin_save_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shutil.copy2(BASE_DIR / "config.example.json", tmp_path / "config.example.json")
+
+            app = launcher.HomeDeskLauncherApp(base_dir=tmp_path, enable_tray=False)
+            try:
+                app.update_idletasks()
+                original_pin = str(app.config_data["pin"])
+
+                # Invalid PIN should fail and leave saved PIN unchanged.
+                app.pin_entry.delete(0, "end")
+                app.pin_entry.insert(0, "a b")
+                self.assertFalse(app._save_custom_pin())
+                self.assertEqual(app.config_data["pin"], original_pin)
+                reloaded = launcher.load_or_init_config(tmp_path)
+                self.assertEqual(reloaded["pin"], original_pin)
+
+                # Toggling visibility should preserve unsaved edits in pin_entry.
+                app.pin_entry.delete(0, "end")
+                app.pin_entry.insert(0, "Custom!2026")
+                app._toggle_pin_visibility()
+                self.assertEqual(app.pin_entry.get(), "Custom!2026")
+                self.assertEqual(app.pin_entry.cget("show"), "")
+                app._toggle_pin_visibility()
+                self.assertEqual(app.pin_entry.get(), "Custom!2026")
+                self.assertEqual(app.pin_entry.cget("show"), "•")
+
+                # Valid custom PIN should persist to config.local.json.
+                self.assertTrue(app._save_custom_pin())
+                self.assertEqual(app.config_data["pin"], "Custom!2026")
+                reloaded = launcher.load_or_init_config(tmp_path)
+                self.assertEqual(reloaded["pin"], "Custom!2026")
             finally:
                 app._quit_app()
 

@@ -3,6 +3,8 @@
   const TOOLBAR_COLLAPSED_KEY = "homedesk_toolbar_collapsed";
 
   // DOM elements
+  const viewport = document.getElementById("viewport");
+  const videoStage = document.getElementById("video-stage");
   const remoteVideo = document.getElementById("remote-video");
   const toolbarWrap = document.getElementById("floating-toolbar");
   const toolbarToggle = document.getElementById("toolbar-toggle");
@@ -10,6 +12,7 @@
   const handleLabel = document.getElementById("handle-label");
 
   const fullscreenBtn = document.getElementById("fullscreen-btn");
+  const zoomBtn = document.getElementById("zoom-btn");
   const qualitySelect = document.getElementById("quality-select");
   const keyboardBtn = document.getElementById("keyboard-btn");
   const dragBtn = document.getElementById("drag-btn");
@@ -54,13 +57,20 @@
   let prevFramesDecoded = null;
   let prevStatsTimestamp = null;
 
-  // Touch gesture state
+  // Touch gesture & zoom/pan state
   const activeTouches = new Map();
   let gestureState = null;
   const TAP_MAX_MS = 260;
   const TAP_MOVE_PX = 12;
   const LONG_PRESS_MS = 450;
   const TWO_FINGER_SCROLL_SCALE = 0.04;
+  const MIN_ZOOM = 1;
+  const MAX_ZOOM = 4;
+  const ZOOM_ACTIVE_EPS = 1.01;
+  const PINCH_START_PX = 10;
+  let zoom = 1;
+  let panX = 0;
+  let panY = 0;
 
   // Map special keys from soft keyboard to KeyboardEvent.code values
   const SOFT_KEY_CODE_MAP = {
@@ -360,10 +370,71 @@
     statsTimer = setInterval(pollStats, 1000);
   }
 
+  function clampPan() {
+    const vw = viewport.clientWidth || window.innerWidth;
+    const vh = viewport.clientHeight || window.innerHeight;
+    const minX = vw * (1 - zoom);
+    const minY = vh * (1 - zoom);
+    panX = Math.min(0, Math.max(minX, panX));
+    panY = Math.min(0, Math.max(minY, panY));
+  }
+
+  function updateZoomButton() {
+    if (!zoomBtn) return;
+    if (zoom > ZOOM_ACTIVE_EPS) {
+      zoomBtn.textContent = `${zoom.toFixed(1)}x ↺`;
+      zoomBtn.classList.add("active");
+    } else {
+      zoomBtn.textContent = "1x";
+      zoomBtn.classList.remove("active");
+    }
+  }
+
+  function applyStageTransform() {
+    if (zoom <= ZOOM_ACTIVE_EPS) {
+      zoom = 1;
+      panX = 0;
+      panY = 0;
+      videoStage.style.transform = "";
+    } else {
+      clampPan();
+      videoStage.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${zoom})`;
+    }
+    updateZoomButton();
+  }
+
+  function resetZoom() {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+    applyStageTransform();
+  }
+
+  function setZoomAtPoint(targetZoom, clientX, clientY) {
+    const rect = viewport.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    const prevZoom = zoom;
+    const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
+
+    if (nextZoom <= ZOOM_ACTIVE_EPS) {
+      resetZoom();
+      return;
+    }
+
+    const stageX = (localX - panX) / prevZoom;
+    const stageY = (localY - panY) / prevZoom;
+    zoom = nextZoom;
+    panX = localX - stageX * zoom;
+    panY = localY - stageY * zoom;
+    applyStageTransform();
+  }
+
   function cleanupPeer() {
     stopStatsPolling();
     clearLongPressTimer();
     releaseDragHoldIfNeeded();
+    resetZoom();
     activeTouches.clear();
     gestureState = null;
     pendingCandidates = [];
@@ -674,6 +745,19 @@
     return { x: sumX / count, y: sumY / count };
   }
 
+  function getTwoTouchMetrics() {
+    if (activeTouches.size < 2) return null;
+    const iter = activeTouches.values();
+    const a = iter.next().value;
+    const b = iter.next().value;
+    if (!a || !b) return null;
+    return {
+      midX: (a.x + b.x) / 2,
+      midY: (a.y + b.y) / 2,
+      dist: Math.hypot(b.x - a.x, b.y - a.y),
+    };
+  }
+
   function handleTouchDown(event) {
     activeTouches.set(event.pointerId, {
       x: event.clientX,
@@ -715,19 +799,30 @@
     } else if (activeTouches.size === 2) {
       clearLongPressTimer();
       releaseDragHoldIfNeeded();
-      const mid = getTouchMidpoint();
+      const metrics = getTwoTouchMetrics();
+      const midX = metrics ? metrics.midX : event.clientX;
+      const midY = metrics ? metrics.midY : event.clientY;
+      const dist = metrics ? metrics.dist : 0;
       if (!gestureState) {
         gestureState = {
           maxTouches: 2,
           moved: false,
           startTime: performance.now(),
-          lastMidY: mid ? mid.y : event.clientY,
+          lastMidX: midX,
+          lastMidY: midY,
+          lastPinchDist: dist,
+          startPinchDist: dist,
+          pinchActive: false,
           longPressTriggered: false,
           longPressTimer: null,
         };
       } else {
         gestureState.maxTouches = Math.max(gestureState.maxTouches, 2);
-        gestureState.lastMidY = mid ? mid.y : event.clientY;
+        gestureState.lastMidX = midX;
+        gestureState.lastMidY = midY;
+        gestureState.lastPinchDist = dist;
+        gestureState.startPinchDist = dist;
+        gestureState.pinchActive = false;
         gestureState.moved = false;
       }
     } else {
@@ -758,16 +853,42 @@
         sendInput({ type: "move", x: coords.x, y: coords.y });
       }
     } else if (activeTouches.size >= 2) {
-      const mid = getTouchMidpoint();
-      if (!mid) return;
-      const dyPx = mid.y - gestureState.lastMidY;
-      gestureState.lastMidY = mid.y;
-      if (Math.abs(dyPx) > 1.5) {
+      const metrics = getTwoTouchMetrics();
+      if (!metrics) return;
+
+      const dxMid = metrics.midX - gestureState.lastMidX;
+      const dyMid = metrics.midY - gestureState.lastMidY;
+      const distDelta = metrics.dist - gestureState.lastPinchDist;
+      const scaleRatio = gestureState.lastPinchDist > 10 ? metrics.dist / gestureState.lastPinchDist : 1;
+
+      const isZooming =
+        gestureState.pinchActive ||
+        Math.abs(metrics.dist - gestureState.startPinchDist) > PINCH_START_PX;
+
+      if (isZooming) {
+        gestureState.moved = true;
+        gestureState.pinchActive = true;
+        panX += dxMid;
+        panY += dyMid;
+        const targetZoom = Math.abs(distDelta) > 1 ? zoom * scaleRatio : zoom;
+        setZoomAtPoint(targetZoom, metrics.midX, metrics.midY);
+      } else if (zoom > ZOOM_ACTIVE_EPS) {
+        if (Math.hypot(dxMid, dyMid) > 1.5) {
+          gestureState.moved = true;
+          panX += dxMid;
+          panY += dyMid;
+          applyStageTransform();
+        }
+      } else if (Math.abs(dyMid) > 1.5) {
         gestureState.moved = true;
         // Natural-feeling vertical scroll (drag up -> scroll down, drag down -> scroll up).
-        const dy = dyPx * TWO_FINGER_SCROLL_SCALE;
+        const dy = dyMid * TWO_FINGER_SCROLL_SCALE;
         sendInput({ type: "wheel", dx: 0, dy });
       }
+
+      gestureState.lastMidX = metrics.midX;
+      gestureState.lastMidY = metrics.midY;
+      gestureState.lastPinchDist = metrics.dist;
     }
   }
 
@@ -992,6 +1113,23 @@
   document.addEventListener("fullscreenchange", syncFullscreenButton);
   document.addEventListener("webkitfullscreenchange", syncFullscreenButton);
 
+  zoomBtn.addEventListener("click", () => {
+    if (zoom > ZOOM_ACTIVE_EPS) {
+      resetZoom();
+    } else {
+      const rect = viewport.getBoundingClientRect();
+      setZoomAtPoint(2, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    }
+  });
+
+  const handleViewportResize = () => {
+    if (zoom > ZOOM_ACTIVE_EPS) {
+      applyStageTransform();
+    }
+  };
+  window.addEventListener("resize", handleViewportResize);
+  window.addEventListener("orientationchange", handleViewportResize);
+
   qualitySelect.addEventListener("change", () => {
     sendSelectedQuality();
   });
@@ -1068,6 +1206,7 @@
   // Initialize
   loadSessionPreferences();
   syncFullscreenButton();
+  updateZoomButton();
   setStatus("Disconnected");
   updateControls();
 })();

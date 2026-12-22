@@ -27,7 +27,7 @@ Local-network remote desktop server for Windows built on Python, `aiohttp`, WebS
 2. In the **HomeDesk Control Panel**:
    - Choose your network adapter (e.g., `Wi-Fi`, `Ethernet`, or `All Interfaces (0.0.0.0)`) and port, then click **Start**.
    - HomeDesk automatically initializes `config.local.json` with a random PIN if missing, and generates/updates the TLS certificate SANs to match the selected IP.
-   - Scan the **QR code** with your iPad or phone (or click **Copy URL**), then enter the **PIN** (masked by default; use **Show**, **Copy PIN**, or **Regenerate**).
+   - Scan the **QR code** with your iPad or phone (or click **Copy URL**), then enter the **PIN** (editable directly in the launcher with **Save PIN**, masked by default; also supports **Show**, **Copy PIN**, and **Regenerate**). Custom PINs must be 4–32 printable ASCII characters with no whitespace; saving while the server is running restarts it automatically.
    - Closing the window hides HomeDesk to the **system tray** (green dot when running, gray when stopped). Use the tray menu to reopen the control panel, start/stop the server, copy the URL, or **Quit** cleanly.
    - Click **Show Logs** to inspect live `server.py` output and launcher events.
 
@@ -69,15 +69,18 @@ Pass `--ip <LAN_IP>` (repeatable) to `scripts/gen_cert.py` if you need extra IP 
 | Two-finger tap | Right-click |
 | Single-finger drag | Smooth absolute cursor move |
 | Long-press + drag (or toggle **Drag** mode) | Left-button click-and-hold drag (windows, text selection) |
-| Two-finger vertical drag | Scroll wheel |
+| Two-finger pinch | Zoom in/out (1× to 4×) around the pinch midpoint |
+| Two-finger drag (when zoomed) | Pan around the zoomed desktop |
+| Two-finger vertical drag (at 1×) | Scroll wheel |
 
-Browser pinch-zoom, overscroll bounce, and accidental text selection are disabled on the video canvas so gestures feel native.
+Native browser overscroll bounce and accidental text selection are disabled on the video canvas so gestures feel native, while the floating toolbar and login modal remain crisp and un-zoomed.
 
 ## Floating Toolbar & HUD
 
 The top-center pill toolbar collapses to a compact handle to keep your desktop unobstructed:
 
 - **Fullscreen**: Toggle browser fullscreen mode.
+- **Zoom (`1x`)**: Quick toggle between `1x` and `2x` centered zoom, or reset back to `1x` when zoomed.
 - **Quality / FPS**: Switch live between `1440p 60fps`, `1080p 60fps`, `1080p 30fps`, and `720p 60fps` (sent over `/ws`).
 - **Keyboard**: Toggle the off-screen soft keyboard input for iPad/phone typing.
 - **Drag**: Toggle sticky click-and-hold mode for single-finger touch dragging.

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="theme-color" content="#07090d">
@@ -12,7 +12,9 @@
 <body>
   <div class="app">
     <main id="viewport" class="viewport">
-      <video id="remote-video" autoplay playsinline muted></video>
+      <div id="video-stage" class="video-stage">
+        <video id="remote-video" autoplay playsinline muted></video>
+      </div>
     </main>
 
     <!-- Collapsible floating toolbar -->
@@ -25,6 +27,7 @@
 
       <div id="toolbar-panel" class="toolbar-pill">
         <button id="fullscreen-btn" class="tb-btn" type="button" title="Toggle fullscreen">Fullscreen</button>
+        <button id="zoom-btn" class="tb-btn" type="button" title="Toggle zoom (1x / 2x / Reset)">1x</button>
 
         <select id="quality-select" class="tb-select" aria-label="Stream quality and FPS" title="Stream quality">
           <option value="2560x1440@60">1440p 60fps</option>

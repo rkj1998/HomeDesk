@@ -173,6 +173,19 @@ def generate_pin() -> str:
     return secrets.token_hex(4).upper()
 
 
+def validate_pin(pin: str) -> tuple[bool, str]:
+    """Validate a custom access PIN (4-32 printable non-whitespace ASCII chars)."""
+    if not isinstance(pin, str) or len(pin) < 4:
+        return False, "PIN must be at least 4 characters long."
+    if len(pin) > 32:
+        return False, "PIN must be 32 characters or fewer."
+    if any(ch.isspace() for ch in pin):
+        return False, "PIN cannot contain spaces or whitespace."
+    if not all(33 <= ord(ch) <= 126 for ch in pin):
+        return False, "PIN must contain only printable ASCII characters."
+    return True, ""
+
+
 def load_or_init_config(base_dir: Path) -> dict[str, Any]:
     """Load config.local.json, initializing from config.example.json if missing."""
     local_path = base_dir / "config.local.json"
@@ -622,43 +635,55 @@ class HomeDeskLauncherApp(ctk.CTk):
         )
         self.copy_url_btn.grid(row=1, column=2, padx=(4, 14), pady=4)
 
-        # PIN Row
+        # PIN Row (editable entry + Save PIN on row 0; secondary actions on row 1)
         pin_row = ctk.CTkFrame(pair_frame, fg_color="transparent")
         pin_row.grid(row=2, column=0, columnspan=3, padx=14, pady=4, sticky="ew")
-        pin_row.grid_columnconfigure(0, weight=1)
+        pin_row.grid_columnconfigure((0, 1, 2), weight=1)
 
-        self.pin_entry = ctk.CTkEntry(pin_row, state="readonly")
-        self.pin_entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+        self.pin_entry = ctk.CTkEntry(
+            pin_row,
+            show="•",
+            placeholder_text="Custom PIN (4-32 chars)",
+        )
+        self.pin_entry.grid(row=0, column=0, columnspan=2, padx=(0, 6), pady=(0, 6), sticky="ew")
+        self.pin_entry.bind("<Return>", lambda _e: self._save_custom_pin())
+
+        self.save_pin_btn = ctk.CTkButton(
+            pin_row,
+            text="Save PIN",
+            width=92,
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+            command=self._save_custom_pin,
+        )
+        self.save_pin_btn.grid(row=0, column=2, pady=(0, 6), sticky="ew")
 
         self.toggle_pin_btn = ctk.CTkButton(
             pin_row,
             text="Show",
-            width=60,
             fg_color="#374151",
             hover_color="#4b5563",
             command=self._toggle_pin_visibility,
         )
-        self.toggle_pin_btn.grid(row=0, column=1, padx=3)
+        self.toggle_pin_btn.grid(row=1, column=0, padx=(0, 3), sticky="ew")
 
         self.copy_pin_btn = ctk.CTkButton(
             pin_row,
             text="Copy PIN",
-            width=76,
             fg_color="#374151",
             hover_color="#4b5563",
             command=self._copy_pin,
         )
-        self.copy_pin_btn.grid(row=0, column=2, padx=3)
+        self.copy_pin_btn.grid(row=1, column=1, padx=3, sticky="ew")
 
         self.regen_pin_btn = ctk.CTkButton(
             pin_row,
             text="Regenerate",
-            width=92,
             fg_color="#374151",
             hover_color="#4b5563",
             command=self._regenerate_pin,
         )
-        self.regen_pin_btn.grid(row=0, column=3, padx=(3, 0))
+        self.regen_pin_btn.grid(row=1, column=2, padx=(3, 0), sticky="ew")
 
         self.pin_note_lbl = ctk.CTkLabel(
             pair_frame,
@@ -829,8 +854,10 @@ class HomeDeskLauncherApp(ctk.CTk):
         self._set_readonly_entry(self.url_entry, url)
 
         pin = str(self.config_data.get("pin", ""))
-        display_pin = pin if self._pin_visible else ("•" * max(len(pin), 8))
-        self._set_readonly_entry(self.pin_entry, display_pin)
+        self.pin_entry.configure(state="normal")
+        self.pin_entry.delete(0, tk.END)
+        self.pin_entry.insert(0, pin)
+        self.pin_entry.configure(show="" if self._pin_visible else "•")
         self.toggle_pin_btn.configure(text="Hide" if self._pin_visible else "Show")
 
         qr_img = generate_qr_image(url, size=180)
@@ -858,7 +885,31 @@ class HomeDeskLauncherApp(ctk.CTk):
 
     def _toggle_pin_visibility(self) -> None:
         self._pin_visible = not self._pin_visible
-        self._refresh_access_display()
+        self.pin_entry.configure(show="" if self._pin_visible else "•")
+        self.toggle_pin_btn.configure(text="Hide" if self._pin_visible else "Show")
+
+    def _save_custom_pin(self) -> bool:
+        candidate = self.pin_entry.get()
+        ok, err = validate_pin(candidate)
+        if not ok:
+            self.pin_note_lbl.configure(text=err, text_color="#f87171")
+            self.append_log(f"[launcher] Invalid PIN: {err}")
+            return False
+
+        self.config_data["pin"] = candidate
+        save_config(self.base_dir, self.config_data)
+        self.pin_entry.configure(show="" if self._pin_visible else "•")
+        if self.controller.is_running:
+            self.pin_note_lbl.configure(
+                text="PIN saved — restarting server to apply...",
+                text_color="#fbbf24",
+            )
+            self.append_log("[launcher] Custom PIN saved. Restarting server to apply...")
+            self._restart_server_async()
+        else:
+            self.pin_note_lbl.configure(text="PIN saved.", text_color="#4ade80")
+            self.append_log("[launcher] Custom PIN saved to config.local.json.")
+        return True
 
     def _regenerate_pin(self) -> None:
         new_pin = generate_pin()
@@ -867,11 +918,15 @@ class HomeDeskLauncherApp(ctk.CTk):
         self._refresh_access_display()
         if self.controller.is_running:
             self.pin_note_lbl.configure(
-                text="Restart server for the new PIN to take effect."
+                text="Restart server for the new PIN to take effect.",
+                text_color="#fbbf24",
             )
             self.append_log("[launcher] Generated new PIN. Restart server to apply.")
         else:
-            self.pin_note_lbl.configure(text="New PIN saved to config.local.json.")
+            self.pin_note_lbl.configure(
+                text="New PIN saved to config.local.json.",
+                text_color="#4ade80",
+            )
             self.append_log("[launcher] Generated new PIN and saved config.")
 
     def _toggle_logs(self) -> None:
