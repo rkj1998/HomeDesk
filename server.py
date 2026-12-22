@@ -1,4 +1,4 @@
-"""HomeDesk HTTPS + PIN-gated WebSocket echo server."""
+"""HomeDesk HTTPS + PIN-gated WebSocket signaling & WebRTC server."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
+from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc.sdp import candidate_from_sdp
+
+from capture import ScreenVideoTrack
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -22,6 +26,7 @@ CONFIG_CANDIDATES = (
 )
 DEFAULT_PIN = "CHANGE_ME_123456"
 AUTH_TIMEOUT_SECONDS = 10.0
+ICE_GATHER_TIMEOUT_SECONDS = 5.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,6 +82,58 @@ def verify_pin(candidate: str, expected: str) -> bool:
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
+async def _wait_for_ice_gathering(
+    pc: RTCPeerConnection, timeout: float = ICE_GATHER_TIMEOUT_SECONDS
+) -> None:
+    """Wait until ICE gathering completes or timeout expires."""
+    if pc.iceGatheringState == "complete":
+        return
+
+    done = asyncio.Event()
+
+    @pc.on("icegatheringstatechange")
+    def on_icegatheringstatechange() -> None:
+        if pc.iceGatheringState == "complete":
+            done.set()
+
+    try:
+        await asyncio.wait_for(done.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("ICE gathering timed out after %.1fs; proceeding with gathered candidates", timeout)
+
+
+async def _close_peer_connection(
+    pc: RTCPeerConnection | None,
+    track: ScreenVideoTrack | None,
+    pcs: dict[RTCPeerConnection, ScreenVideoTrack | None],
+) -> None:
+    """Stop a ScreenVideoTrack and close its RTCPeerConnection idempotently."""
+    if track is not None:
+        track.stop()
+    if pc is not None:
+        pcs.pop(pc, None)
+        if pc.connectionState != "closed":
+            await pc.close()
+
+
+async def _on_shutdown(app: web.Application) -> None:
+    """Close all remaining peer connections cleanly on server shutdown."""
+    pcs: dict[RTCPeerConnection, ScreenVideoTrack | None] = app.get("pcs", {})
+    if not pcs:
+        return
+    logger.info("Shutting down %d active peer connection(s)", len(pcs))
+    items = list(pcs.items())
+    pcs.clear()
+    coros = []
+    for pc, track in items:
+        if track is not None:
+            track.stop()
+        if pc.connectionState != "closed":
+            coros.append(pc.close())
+    if coros:
+        await asyncio.gather(*coros, return_exceptions=True)
+
+
 async def handle_index(_request: web.Request) -> web.FileResponse:
     return web.FileResponse(WEB_DIR / "index.html")
 
@@ -85,8 +142,38 @@ async def handle_health(_request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
+async def _handle_ice_candidate(pc: RTCPeerConnection | None, payload: dict[str, Any]) -> None:
+    """Apply an incoming trickle ICE candidate to the active RTCPeerConnection."""
+    if pc is None:
+        return
+    raw_candidate = payload.get("candidate")
+    if not raw_candidate:
+        return
+
+    if isinstance(raw_candidate, dict):
+        sdp_mid = raw_candidate.get("sdpMid")
+        sdp_mline_index = raw_candidate.get("sdpMLineIndex")
+        cand_str = raw_candidate.get("candidate")
+    else:
+        sdp_mid = payload.get("sdpMid")
+        sdp_mline_index = payload.get("sdpMLineIndex")
+        cand_str = raw_candidate
+
+    if not isinstance(cand_str, str) or not cand_str.strip():
+        return
+    if cand_str.startswith("candidate:"):
+        cand_str = cand_str[len("candidate:") :]
+
+    candidate = candidate_from_sdp(cand_str)
+    candidate.sdpMid = sdp_mid
+    candidate.sdpMLineIndex = sdp_mline_index
+    await pc.addIceCandidate(candidate)
+
+
 async def handle_ws(request: web.Request) -> web.StreamResponse:
     expected_pin = str(request.app["pin"])
+    config: dict[str, Any] = request.app["config"]
+    pcs: dict[RTCPeerConnection, ScreenVideoTrack | None] = request.app["pcs"]
 
     # If ?pin=... query param is supplied, reject immediately with HTTP 401 on mismatch.
     if "pin" in request.query:
@@ -131,16 +218,132 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     logger.info("WS client authenticated from %s", request.remote)
     await ws.send_json({"type": "auth_ok"})
 
-    async for msg in ws:
-        if msg.type == WSMsgType.TEXT:
-            try:
-                data = json.loads(msg.data)
-            except json.JSONDecodeError:
-                data = msg.data
-            await ws.send_json({"type": "echo", "data": data})
-        elif msg.type == WSMsgType.ERROR:
-            logger.warning("WS error from %s: %s", request.remote, ws.exception())
-            break
+    pc: RTCPeerConnection | None = None
+    video_track: ScreenVideoTrack | None = None
+    cleanup_tasks: set[asyncio.Task[Any]] = set()
+
+    def schedule_cleanup(target_pc: RTCPeerConnection, target_track: ScreenVideoTrack) -> None:
+        task = asyncio.create_task(_close_peer_connection(target_pc, target_track, pcs))
+        cleanup_tasks.add(task)
+        task.add_done_callback(cleanup_tasks.discard)
+
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    await ws.send_json({"type": "echo", "data": msg.data})
+                    continue
+
+                if not isinstance(data, dict):
+                    await ws.send_json({"type": "echo", "data": data})
+                    continue
+
+                msg_type = data.get("type")
+
+                if msg_type == "offer":
+                    sdp = data.get("sdp")
+                    sdp_type = data.get("sdpType") or "offer"
+                    if not isinstance(sdp, str) or not sdp.strip():
+                        await ws.send_json({"type": "error", "message": "Invalid SDP offer"})
+                        continue
+
+                    # Replace any previous peer connection on this WebSocket.
+                    if pc is not None or video_track is not None:
+                        await _close_peer_connection(pc, video_track, pcs)
+                        pc = None
+                        video_track = None
+
+                    try:
+                        video_track = ScreenVideoTrack(
+                            monitor_index=int(config.get("monitor_index", 0)),
+                            fps=int(config.get("fps", 60)),
+                            max_width=config.get("max_width", 2560),
+                            max_height=config.get("max_height", 1440),
+                        )
+                    except Exception as exc:
+                        logger.error("Failed to create ScreenVideoTrack: %s", exc)
+                        await ws.send_json({"type": "error", "message": f"Capture error: {exc}"})
+                        continue
+
+                    current_pc = RTCPeerConnection()
+                    current_track = video_track
+                    pc = current_pc
+                    pcs[current_pc] = current_track
+
+                    @current_pc.on("iceconnectionstatechange")
+                    def on_iceconnectionstatechange() -> None:
+                        state = current_pc.iceConnectionState
+                        logger.info("ICE connection state for %s: %s", request.remote, state)
+                        if state in ("failed", "closed"):
+                            schedule_cleanup(current_pc, current_track)
+
+                    @current_pc.on("connectionstatechange")
+                    def on_connectionstatechange() -> None:
+                        state = current_pc.connectionState
+                        logger.info("PC connection state for %s: %s", request.remote, state)
+                        if state in ("failed", "closed"):
+                            schedule_cleanup(current_pc, current_track)
+
+                    current_pc.addTrack(current_track)
+                    try:
+                        await current_pc.setRemoteDescription(
+                            RTCSessionDescription(sdp=sdp, type=sdp_type)
+                        )
+                        answer = await current_pc.createAnswer()
+                        await current_pc.setLocalDescription(answer)
+                        await _wait_for_ice_gathering(current_pc)
+                    except Exception as exc:
+                        logger.error("WebRTC negotiation failed for %s: %s", request.remote, exc)
+                        await _close_peer_connection(current_pc, current_track, pcs)
+                        if pc is current_pc:
+                            pc = None
+                            video_track = None
+                        await ws.send_json({"type": "error", "message": f"Negotiation failed: {exc}"})
+                        continue
+
+                    if current_pc.localDescription is not None:
+                        await ws.send_json(
+                            {
+                                "type": "answer",
+                                "sdp": current_pc.localDescription.sdp,
+                                "sdpType": current_pc.localDescription.type,
+                            }
+                        )
+                        logger.info("Sent SDP answer to %s", request.remote)
+
+                elif msg_type == "ice":
+                    try:
+                        await _handle_ice_candidate(pc, data)
+                    except Exception as exc:
+                        logger.warning("Ignoring invalid ICE candidate from %s: %s", request.remote, exc)
+
+                elif msg_type == "quality":
+                    if video_track is None:
+                        await ws.send_json({"type": "error", "message": "No active video track"})
+                        continue
+                    try:
+                        profile = video_track.set_profile(
+                            max_width=data.get("max_width"),
+                            max_height=data.get("max_height"),
+                            fps=data.get("fps"),
+                        )
+                    except (TypeError, ValueError) as exc:
+                        await ws.send_json({"type": "error", "message": f"Invalid quality profile: {exc}"})
+                        continue
+                    await ws.send_json({"type": "quality_ack", **profile})
+
+                else:
+                    await ws.send_json({"type": "echo", "data": data})
+
+            elif msg.type == WSMsgType.ERROR:
+                logger.warning("WS error from %s: %s", request.remote, ws.exception())
+                break
+    finally:
+        await _close_peer_connection(pc, video_track, pcs)
+        if cleanup_tasks:
+            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
     logger.info("WS client disconnected from %s", request.remote)
     return ws
@@ -153,6 +356,8 @@ def create_app(config: dict[str, Any]) -> web.Application:
         raise ValueError("Configuration must define a non-empty 'pin'.")
     app["config"] = config
     app["pin"] = pin
+    app["pcs"] = {}
+    app.on_shutdown.append(_on_shutdown)
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/health", handle_health)
