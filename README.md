@@ -1,48 +1,75 @@
 # HomeDesk
 
-Local-network remote desktop server for Windows built on Python, `aiohttp`, WebSockets, and WebRTC.
+Local-network remote desktop server for Windows built on Python, `aiohttp`, WebSockets, WebRTC (`aiortc`), `dxcam`, and Win32 `SendInput`.
 
 ## Architecture
 
-- **`server.py`**: Single-process `aiohttp` HTTPS server serving `web/`, `GET /health`, and a PIN-gated WebSocket endpoint (`GET /ws`).
+- **`server.py`**: Single-process `aiohttp` HTTPS server serving `web/`, `GET /health`, and a PIN-gated WebSocket signaling endpoint (`GET /ws`) with WebRTC video & DataChannel setup.
+- **`capture.py`**: Desktop screen capture (`ScreenVideoTrack`) powered by `dxcam` with configurable FPS and resolution profiles.
+- **`input_win.py`**: DPI-aware Win32 `SendInput` mouse, keyboard, hotkey combo, and clipboard injection helpers (`WinInputInjector`).
+- **`web/`**: Full-bleed dark web client (`index.html`, `styles.css`, `app.js`) with PIN modal, touch gestures for iPad/phone, collapsible floating toolbar, soft keyboard forwarding, clipboard sync, and live stats HUD.
+- **`start_homedesk.ps1`**: One-command Windows PowerShell launcher that prepares `venv`, generates `config.local.json` with a random PIN, creates the TLS certificate if missing, prints LAN URLs, and starts `server.py`.
 - **`scripts/gen_cert.py`**: Generates a self-signed RSA-2048 TLS certificate and private key (`certs/homedesk.pem`, `certs/homedesk.key`) with SAN entries for `localhost`, `127.0.0.1`, detected local IPv4 addresses, and any extra `--ip` arguments.
-- **`web/index.html`**: Minimal dark browser UI for verifying PIN authentication and WSS echo.
 - **`config.example.json`**: Tracked configuration template. Copy to `config.local.json` (gitignored) for your local settings.
 
-Milestone 1 establishes the HTTPS + PIN-gated WSS echo shell; screen capture (`dxcam`), WebRTC streaming (`aiortc`), and input control build on top of this foundation.
+## Quick Start (Windows / PowerShell)
 
-## Setup (Windows / PowerShell)
+Run the launcher from the repository root:
 
-1. **Create a virtual environment and install dependencies**
+```powershell
+.\start_homedesk.ps1
+```
 
-   ```powershell
-   python -m venv venv
-   venv\Scripts\pip.exe install -r requirements.txt
-   ```
+On first run, `start_homedesk.ps1` will:
 
-2. **Generate a self-signed TLS certificate**
+1. Create `.\venv` and install `requirements.txt` (pass `-InstallDeps` anytime to reinstall dependencies).
+2. Copy `config.example.json` to `config.local.json` and generate a random 8-character hex PIN (printed once in the console).
+3. Run `scripts/gen_cert.py` if the TLS certificate/key referenced in `config.local.json` are missing.
+4. Print your LAN URL(s) (`https://<LAN_IP>:8443`) and start `server.py`.
 
-   ```powershell
-   venv\Scripts\python.exe scripts/gen_cert.py
-   ```
+### Manual Setup (Optional)
 
-   Pass `--ip <LAN_IP>` (repeatable) if you need to include extra IP addresses in the certificate SAN list, or `--days <N>` to change validity (default: `825`).
+```powershell
+python -m venv venv
+venv\Scripts\pip.exe install -r requirements.txt
+venv\Scripts\python.exe scripts/gen_cert.py
+Copy-Item config.example.json config.local.json
+# Edit config.local.json and set a strong random PIN
+venv\Scripts\python.exe server.py
+```
 
-3. **Create your local configuration**
+Pass `--ip <LAN_IP>` (repeatable) to `scripts/gen_cert.py` if you need extra IP addresses in the certificate SAN list, or `--days <N>` to change validity (default: `825`). Never commit `config.local.json`, `*.pem`, or `*.key`.
 
-   ```powershell
-   Copy-Item config.example.json config.local.json
-   ```
+## Touch Gestures (iPad & Phone)
 
-   Edit `config.local.json` and replace the placeholder `pin` with a strong random PIN. Never commit `config.local.json`, `*.pem`, or `*.key`.
+| Gesture | Action |
+| --- | --- |
+| Single-finger tap | Move cursor and left-click |
+| Two-finger tap | Right-click |
+| Single-finger drag | Smooth absolute cursor move |
+| Long-press + drag (or toggle **Drag** mode) | Left-button click-and-hold drag (windows, text selection) |
+| Two-finger vertical drag | Scroll wheel |
 
-4. **Run the server**
+Browser pinch-zoom, overscroll bounce, and accidental text selection are disabled on the video canvas so gestures feel native.
 
-   ```powershell
-   venv\Scripts\python.exe server.py
-   ```
+## Floating Toolbar & HUD
 
-   Open `https://<your-host>:8443` in a browser on your LAN.
+The top-center pill toolbar collapses to a compact handle to keep your desktop unobstructed:
+
+- **Fullscreen**: Toggle browser fullscreen mode.
+- **Quality / FPS**: Switch live between `1440p 60fps`, `1080p 60fps`, `1080p 30fps`, and `720p 60fps` (sent over `/ws`).
+- **Keyboard**: Toggle the off-screen soft keyboard input for iPad/phone typing.
+- **Drag**: Toggle sticky click-and-hold mode for single-finger touch dragging.
+- **Ctrl+Alt+Del**: Send the `ctrl_alt_del` hotkey combo over the WebRTC DataChannel.
+- **Clipboard**: Read your browser clipboard and push it to the Windows PC clipboard (with toast confirmation).
+- **HUD**: Toggle the live corner overlay showing connection state, FPS, resolution, and RTT (polled every second from `pc.getStats()`).
+- **Reconnect / Disconnect**: Quickly re-establish the session or disconnect back to the PIN login modal.
+
+## Keyboard & Clipboard Notes
+
+- On laptops/desktops, physical `keydown`/`keyup` events are forwarded automatically whenever no input/select control (such as the PIN box, quality selector, or soft keyboard input) is focused.
+- On iPad/phone, tap **Keyboard** in the toolbar to open the OS keyboard. Typed text is sent via `{"type": "text", ...}` and special keys (`Backspace`, `Enter`, `Tab`, `Escape`, arrow keys, `Delete`, `Home`, `End`, `PageUp`, `PageDown`) are sent via `{"type": "key", ...}`.
+- **Clipboard** sync uses `navigator.clipboard.readText()`. Some browsers prompt for clipboard permission on first click, and HTTPS is required (already provided by HomeDesk).
 
 ## LAN-Only Binding
 
@@ -50,7 +77,10 @@ Milestone 1 establishes the HTTPS + PIN-gated WSS echo shell; screen capture (`d
 
 ## Windows Firewall
 
-To allow connections from other devices on your home network, permit inbound TCP traffic on your configured port (default `8443`) for the **Private** network profile in Windows Defender Firewall.
+To allow connections from laptops, iPads, or phones on your home network, configure Windows Defender Firewall for the **Private** network profile:
+
+- Allow inbound **TCP** traffic on your configured port (default `8443`) for HTTPS and WebSocket signaling.
+- Allow inbound **UDP** traffic (for Python/`venv\Scripts\python.exe` or your WebRTC port range) so WebRTC media and DataChannel streams connect smoothly on the LAN.
 
 ## Browser Self-Signed Certificate
 
