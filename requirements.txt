@@ -1,0 +1,7 @@
+aiohttp
+aiortc
+dxcam
+cryptography
+av
+numpy
+pillow

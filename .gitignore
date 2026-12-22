@@ -1,0 +1,23 @@
+# Secrets & TLS
+*.key
+*.pem
+*.crt
+certs/
+config.local.json
+
+# Python / build / cache
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# Node / OS / IDE
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
