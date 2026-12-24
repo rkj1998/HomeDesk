@@ -392,7 +392,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     else:
         pre_authenticated = False
 
-    ws = web.WebSocketResponse()
+    ws = web.WebSocketResponse(heartbeat=15.0)
     await ws.prepare(request)
 
     if not pre_authenticated:

@@ -75,6 +75,14 @@
   let statsTimer = null;
   let prevFramesDecoded = null;
   let prevStatsTimestamp = null;
+  let pendingMoveCoords = null;
+  let moveFlushTimer = null;
+  let lastMoveSentAt = 0;
+  let disconnectRecoveryTimer = null;
+  let userSelectedQuality = false;
+
+  const MOVE_THROTTLE_MS = 16;
+  const DISCONNECT_RECOVERY_MS = 5000;
 
   // Touch gesture & zoom/pan state
   const activeTouches = new Map();
@@ -238,7 +246,50 @@
     }
   }
 
+  function clearPendingMove() {
+    if (moveFlushTimer) {
+      clearTimeout(moveFlushTimer);
+      moveFlushTimer = null;
+    }
+    pendingMoveCoords = null;
+  }
+
+  function clearDisconnectRecoveryTimer() {
+    if (disconnectRecoveryTimer) {
+      clearTimeout(disconnectRecoveryTimer);
+      disconnectRecoveryTimer = null;
+    }
+  }
+
+  function sendThrottledMove(coords) {
+    if (!coords) return;
+    const now = performance.now();
+    const elapsed = now - lastMoveSentAt;
+    if (elapsed >= MOVE_THROTTLE_MS && !moveFlushTimer) {
+      lastMoveSentAt = now;
+      pendingMoveCoords = null;
+      sendInput({ type: "move", x: coords.x, y: coords.y });
+      return;
+    }
+    pendingMoveCoords = coords;
+    if (!moveFlushTimer) {
+      const delay = Math.max(0, MOVE_THROTTLE_MS - elapsed);
+      moveFlushTimer = setTimeout(() => {
+        moveFlushTimer = null;
+        if (pendingMoveCoords) {
+          const next = pendingMoveCoords;
+          pendingMoveCoords = null;
+          lastMoveSentAt = performance.now();
+          sendInput({ type: "move", x: next.x, y: next.y });
+        }
+      }, delay);
+    }
+  }
+
   function sendInput(payload) {
+    if (payload && payload.type === "mouse") {
+      clearPendingMove();
+    }
     if (inputChannel && inputChannel.readyState === "open") {
       inputChannel.send(JSON.stringify(payload));
       return true;
@@ -364,6 +415,25 @@
       max_height: Number(match[2]),
       fps: Number(match[3]),
     };
+  }
+
+  function applySmartDefaultQuality() {
+    if (userSelectedQuality || !qualitySelect) return;
+    const isMobile =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches;
+    const host = (location.hostname || "").toLowerCase();
+    const isRemote = host.endsWith(".duckdns.org") || host.endsWith(".ts.net");
+
+    let preset = "2560x1440@60";
+    if (isRemote && isMobile) {
+      preset = "1280x720@30";
+    } else if (isRemote) {
+      preset = "1920x1080@30";
+    } else if (isMobile) {
+      preset = "1920x1080@60";
+    }
+    qualitySelect.value = preset;
   }
 
   function sendSelectedQuality() {
@@ -512,6 +582,8 @@
 
   function cleanupPeer() {
     stopStatsPolling();
+    clearDisconnectRecoveryTimer();
+    clearPendingMove();
     clearLongPressTimer();
     releaseDragHoldIfNeeded();
     releaseAllRemoteKeys();
@@ -639,6 +711,7 @@
       if (!pc) return;
       switch (pc.connectionState) {
         case "connected":
+          clearDisconnectRecoveryTimer();
           setStatus("Connected", "connected");
           hideLoginModal();
           startStatsPolling();
@@ -652,14 +725,30 @@
           setStatus("Reconnecting…", "error");
           stopStatsPolling();
           updateControls();
+          if (!disconnectRecoveryTimer && activePin && !intentionalDisconnect) {
+            disconnectRecoveryTimer = setTimeout(() => {
+              disconnectRecoveryTimer = null;
+              if (
+                pc &&
+                pc.connectionState === "disconnected" &&
+                activePin &&
+                !intentionalDisconnect
+              ) {
+                showToast("Connection stalled — reconnecting…");
+                connect(activePin);
+              }
+            }, DISCONNECT_RECOVERY_MS);
+          }
           break;
         case "failed":
+          clearDisconnectRecoveryTimer();
           setStatus("Stream failed", "error");
           cleanupPeer();
           showLoginModal("WebRTC stream failed. Check your network and reconnect.");
           updateControls();
           break;
         case "closed":
+          clearDisconnectRecoveryTimer();
           stopStatsPolling();
           updateControls();
           break;
@@ -935,7 +1024,7 @@
       const coords = getNormalizedCoords(touch.x, touch.y);
       if (coords) {
         lastTouchCoords = coords;
-        sendInput({ type: "move", x: coords.x, y: coords.y });
+        sendThrottledMove(coords);
       }
     } else if (activeTouches.size >= 2) {
       const metrics = getTwoTouchMetrics();
@@ -1053,7 +1142,7 @@
 
     const coords = getNormalizedCoords(event.clientX, event.clientY);
     if (!coords) return;
-    sendInput({ type: "move", x: coords.x, y: coords.y });
+    sendThrottledMove(coords);
   });
 
   remoteVideo.addEventListener("pointerup", (event) => {
@@ -1259,6 +1348,7 @@
   window.addEventListener("orientationchange", handleViewportResize);
 
   qualitySelect.addEventListener("change", () => {
+    userSelectedQuality = true;
     sendSelectedQuality();
     qualitySelect.blur();
   });
@@ -1340,6 +1430,7 @@
 
   // Initialize
   loadSessionPreferences();
+  applySmartDefaultQuality();
   syncFullscreenButton();
   updateZoomButton();
   setStatus("Disconnected");

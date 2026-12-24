@@ -151,6 +151,8 @@ class ScreenVideoTrack(VideoStreamTrack):
         self._max_width = int(max_width) if max_width is not None else None
         self._max_height = int(max_height) if max_height is not None else None
         self._last_frame: np.ndarray | None = None
+        self._last_formatted_frame: av.VideoFrame | None = None
+        self._last_target_size: tuple[int, int] | None = None
         self._stopped = False
 
         self._start_time: float | None = None
@@ -190,6 +192,9 @@ class ScreenVideoTrack(VideoStreamTrack):
             self._max_width,
             self._max_height,
         )
+        if (target_w, target_h) != self._last_target_size:
+            self._last_formatted_frame = None
+            self._last_target_size = None
         logger.info(
             "Updated ScreenVideoTrack profile: max=%sx%s -> target=%dx%d @ %d fps",
             self._max_width,
@@ -206,6 +211,47 @@ class ScreenVideoTrack(VideoStreamTrack):
             "height": target_h,
         }
 
+    def _capture_and_format_frame(self) -> av.VideoFrame:
+        captured = camera_manager.grab(self._monitor_index)
+        if captured is not None:
+            self._last_frame = captured
+            src_h, src_w = captured.shape[0], captured.shape[1]
+            target_w, target_h = compute_target_size(
+                src_w, src_h, self._max_width, self._max_height
+            )
+            frame = av.VideoFrame.from_ndarray(captured, format="rgb24")
+            if target_w != frame.width or target_h != frame.height:
+                frame = frame.reformat(width=target_w, height=target_h)
+            self._last_formatted_frame = frame
+            self._last_target_size = (target_w, target_h)
+            return frame
+
+        if self._last_frame is not None:
+            src_h, src_w = self._last_frame.shape[0], self._last_frame.shape[1]
+        else:
+            src_w, src_h = self._native_width, self._native_height
+
+        target_w, target_h = compute_target_size(
+            src_w, src_h, self._max_width, self._max_height
+        )
+        if (
+            self._last_formatted_frame is not None
+            and self._last_target_size == (target_w, target_h)
+        ):
+            return self._last_formatted_frame
+
+        if self._last_frame is None:
+            self._last_frame = np.zeros(
+                (self._native_height, self._native_width, 3), dtype=np.uint8
+            )
+
+        frame = av.VideoFrame.from_ndarray(self._last_frame, format="rgb24")
+        if target_w != frame.width or target_h != frame.height:
+            frame = frame.reformat(width=target_w, height=target_h)
+        self._last_formatted_frame = frame
+        self._last_target_size = (target_w, target_h)
+        return frame
+
     async def recv(self) -> av.VideoFrame:
         if self._stopped or self.readyState != "live":
             raise MediaStreamError
@@ -215,10 +261,13 @@ class ScreenVideoTrack(VideoStreamTrack):
         if self._start_time is None:
             self._start_time = now
             self._next_frame_time = now
+            await asyncio.sleep(0)
         elif self._next_frame_time is not None:
             wait = self._next_frame_time - now
             if wait > 0:
                 await asyncio.sleep(wait)
+            else:
+                await asyncio.sleep(0)
             now = time.monotonic()
 
         if self._stopped or self.readyState != "live":
@@ -230,20 +279,10 @@ class ScreenVideoTrack(VideoStreamTrack):
         else:
             self._next_frame_time += frame_interval
 
-        captured = camera_manager.grab(self._monitor_index)
-        if captured is not None:
-            self._last_frame = captured
-        elif self._last_frame is None:
-            self._last_frame = np.zeros(
-                (self._native_height, self._native_width, 3), dtype=np.uint8
-            )
+        frame = await asyncio.to_thread(self._capture_and_format_frame)
 
-        frame = av.VideoFrame.from_ndarray(self._last_frame, format="rgb24")
-        target_w, target_h = compute_target_size(
-            frame.width, frame.height, self._max_width, self._max_height
-        )
-        if target_w != frame.width or target_h != frame.height:
-            frame = frame.reformat(width=target_w, height=target_h)
+        if self._stopped or self.readyState != "live":
+            raise MediaStreamError
 
         pts = int((now - self._start_time) * VIDEO_CLOCK_RATE)
         if pts <= self._last_pts:
