@@ -20,12 +20,14 @@ from aiortc import (
     RTCConfiguration,
     RTCIceServer,
     RTCPeerConnection,
+    RTCRtpSender,
     RTCSessionDescription,
 )
 from aiortc.sdp import candidate_from_sdp
 
 from capture import ScreenVideoTrack
 from input_win import WinInputInjector
+from nvenc_codec import configure_codecs
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -320,6 +322,24 @@ async def _handle_ice_candidate(pc: RTCPeerConnection | None, payload: dict[str,
     await pc.addIceCandidate(candidate)
 
 
+def _prefer_h264_codec(pc: RTCPeerConnection) -> None:
+    """Reorder video transceiver codec preferences so H.264 precedes VP8/VP9."""
+    try:
+        capabilities = RTCRtpSender.getCapabilities("video")
+        if capabilities is None or not capabilities.codecs:
+            return
+        h264_codecs = [c for c in capabilities.codecs if c.mimeType.lower() == "video/h264"]
+        if not h264_codecs:
+            return
+        other_codecs = [c for c in capabilities.codecs if c.mimeType.lower() != "video/h264"]
+        preferred = h264_codecs + other_codecs
+        for transceiver in pc.getTransceivers():
+            if transceiver.kind == "video":
+                transceiver.setCodecPreferences(preferred)
+    except Exception as exc:
+        logger.warning("Could not set H.264 codec preference: %s", exc)
+
+
 def _attach_input_datachannel(pc: RTCPeerConnection, injector: WinInputInjector | None, remote: Any) -> None:
     """Attach a listener for the 'input' WebRTC DataChannel."""
 
@@ -534,6 +554,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
                             schedule_cleanup(current_pc, current_track)
 
                     current_pc.addTrack(current_track)
+                    _prefer_h264_codec(current_pc)
                     _attach_input_datachannel(current_pc, input_injector, request.remote)
                     try:
                         await current_pc.setRemoteDescription(
@@ -605,6 +626,12 @@ def create_app(config: dict[str, Any]) -> web.Application:
     app["config"] = config
     app["pin"] = pin
     app["pcs"] = {}
+    app["codec_info"] = configure_codecs(
+        prefer_nvenc=bool(config.get("prefer_nvenc", True)),
+        default_bitrate=int(config.get("default_bitrate", 8_000_000)),
+        max_bitrate=int(config.get("max_bitrate", 25_000_000)),
+        max_fps=int(config.get("max_fps", 120)),
+    )
     rl_cfg = config.get("auth_rate_limit")
     if isinstance(rl_cfg, dict):
         app["rate_limiter"] = AuthRateLimiter(

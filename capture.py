@@ -220,8 +220,7 @@ class ScreenVideoTrack(VideoStreamTrack):
                 src_w, src_h, self._max_width, self._max_height
             )
             frame = av.VideoFrame.from_ndarray(captured, format="rgb24")
-            if target_w != frame.width or target_h != frame.height:
-                frame = frame.reformat(width=target_w, height=target_h)
+            frame = frame.reformat(width=target_w, height=target_h, format="yuv420p")
             self._last_formatted_frame = frame
             self._last_target_size = (target_w, target_h)
             return frame
@@ -246,8 +245,7 @@ class ScreenVideoTrack(VideoStreamTrack):
             )
 
         frame = av.VideoFrame.from_ndarray(self._last_frame, format="rgb24")
-        if target_w != frame.width or target_h != frame.height:
-            frame = frame.reformat(width=target_w, height=target_h)
+        frame = frame.reformat(width=target_w, height=target_h, format="yuv420p")
         self._last_formatted_frame = frame
         self._last_target_size = (target_w, target_h)
         return frame
