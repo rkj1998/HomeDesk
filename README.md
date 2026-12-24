@@ -81,7 +81,7 @@ The top-center pill toolbar collapses to a compact handle to keep your desktop u
 
 - **Fullscreen**: Toggle browser fullscreen mode.
 - **Zoom (`1x`)**: Quick toggle between `1x` and `2x` centered zoom, or reset back to `1x` when zoomed.
-- **Quality / FPS**: Switch live between `1440p 60fps`, `1080p 60fps`, `1080p 30fps`, and `720p 60fps` (sent over `/ws`).
+- **Quality / FPS**: Switch live between `1440p 60fps`, `1080p 60fps`, `1080p 30fps`, `720p 60fps`, and `720p 30fps` (sent over `/ws`).
 - **Keyboard**: Toggle the off-screen soft keyboard input for iPad/phone typing.
 - **Drag**: Toggle sticky click-and-hold mode for single-finger touch dragging.
 - **Ctrl+Alt+Del**: Send the `ctrl_alt_del` hotkey combo over the WebRTC DataChannel.
@@ -98,6 +98,16 @@ The top-center pill toolbar collapses to a compact handle to keep your desktop u
 ## LAN-Only Binding
 
 `config.example.json` defaults to `"host": "0.0.0.0"` for quick setup. For strict LAN-only binding, set `"host"` in `config.local.json` to your PC's Wi-Fi or Ethernet IPv4 address (for example from `ipconfig`).
+
+## Remote Access over the Internet (Tailscale)
+
+To access HomeDesk securely from outside your home network without opening router ports, install and sign in to [Tailscale](https://tailscale.com/) on both your Windows PC and your remote device (laptop, iPad, or phone).
+
+1. In the **HomeDesk Control Panel**, select **`All Interfaces (0.0.0.0)`** (for dual LAN + Tailscale access) or the **`Tailscale`** interface, then start or restart the server.
+2. When Tailscale is running, the launcher automatically detects your Tailscale IPv4 address and MagicDNS hostname, includes them in the self-signed TLS certificate SANs, and displays a **Remote (Tailscale)** URL (`https://<machine>.<tailnet>.ts.net:8443`) with **Copy Remote** and a **QR** toggle button.
+3. On slower hotel, café, or mobile connections, switch the floating toolbar quality preset to **`720p 30fps`** for smoother responsiveness.
+4. Set Windows **Sleep** to **Never** in Power Settings (on AC power) so the PC stays reachable while you are away.
+5. **Windows Lock Screen note**: Screen capture (`dxcam`) cannot capture the Windows secure desktop (Lock Screen / UAC prompts). Keep the PC unlocked when unattended remote access is needed, or use Windows' built-in sign-in only after connecting via a secondary method if the session locks.
 
 ## Windows Firewall
 

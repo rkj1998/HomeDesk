@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import datetime
 import ipaddress
+import json
+import os
 import socket
+import subprocess
 from pathlib import Path
 
 from cryptography import x509
@@ -43,11 +46,50 @@ def detect_local_ipv4_addresses() -> list[str]:
     return sorted(found)
 
 
+def detect_tailscale_dns_name() -> str | None:
+    """Return the local Tailscale MagicDNS name (without trailing dot) if running."""
+    kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 2,
+    }
+    if os.name == "nt":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            kwargs["creationflags"] = create_no_window
+
+    try:
+        proc = subprocess.run(["tailscale", "status", "--json"], **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    try:
+        data = json.loads(proc.stdout)
+    except (TypeError, ValueError):
+        return None
+
+    if not isinstance(data, dict) or data.get("BackendState") != "Running":
+        return None
+
+    self_info = data.get("Self")
+    if not isinstance(self_info, dict):
+        return None
+
+    dns_name = str(self_info.get("DNSName") or "").strip().rstrip(".")
+    return dns_name or None
+
+
 def generate_self_signed_cert(
     cert_path: Path,
     key_path: Path,
     extra_ips: list[str],
     days: int,
+    extra_dns: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Generate an RSA-2048 self-signed cert and write PEM files."""
     if days <= 0:
@@ -62,7 +104,21 @@ def generate_self_signed_cert(
         ]
     )
 
-    dns_names = ["localhost"]
+    dns_names: list[str] = ["localhost"]
+    seen_dns: set[str] = {"localhost"}
+    dns_candidates: list[str] = []
+    if extra_dns:
+        dns_candidates.extend(extra_dns)
+    ts_dns = detect_tailscale_dns_name()
+    if ts_dns:
+        dns_candidates.append(ts_dns)
+
+    for raw_dns in dns_candidates:
+        cleaned = raw_dns.strip().rstrip(".")
+        if cleaned and cleaned.lower() not in seen_dns:
+            seen_dns.add(cleaned.lower())
+            dns_names.append(cleaned)
+
     ip_strings: list[str] = ["127.0.0.1"]
     seen_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = {
         ipaddress.ip_address("127.0.0.1")
@@ -147,6 +203,12 @@ def parse_args() -> argparse.Namespace:
         help="Additional IP address to include in SAN (may be passed multiple times).",
     )
     parser.add_argument(
+        "--dns",
+        action="append",
+        default=[],
+        help="Additional DNS name to include in SAN (may be passed multiple times).",
+    )
+    parser.add_argument(
         "--days",
         type=int,
         default=825,
@@ -165,6 +227,7 @@ def main() -> int:
         key_path=key_path,
         extra_ips=args.ip,
         days=args.days,
+        extra_dns=args.dns,
     )
 
     print(f"Generated certificate: {cert_path}")

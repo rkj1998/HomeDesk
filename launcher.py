@@ -58,6 +58,8 @@ _ETH_KEYWORDS = ("ethernet", "eth", "lan")
 
 def _classify_interface(name: str) -> str:
     lower = name.lower()
+    if "tailscale" in lower:
+        return "Tailscale"
     if any(k in lower for k in _WIFI_KEYWORDS):
         return "Wi-Fi"
     if any(k in lower for k in _VPN_KEYWORDS):
@@ -65,6 +67,57 @@ def _classify_interface(name: str) -> str:
     if any(k in lower for k in _ETH_KEYWORDS):
         return "Ethernet"
     return "LAN"
+
+
+def detect_tailscale_info() -> dict[str, str] | None:
+    """Return Tailscale IPv4 and MagicDNS name when Tailscale is running."""
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 2,
+    }
+    if os.name == "nt" and CREATE_NO_WINDOW:
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+
+    try:
+        proc = subprocess.run(["tailscale", "status", "--json"], **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    try:
+        data = json.loads(proc.stdout)
+    except (TypeError, ValueError):
+        return None
+
+    if not isinstance(data, dict) or data.get("BackendState") != "Running":
+        return None
+
+    self_info = data.get("Self")
+    if not isinstance(self_info, dict):
+        return None
+
+    ipv4 = ""
+    raw_ips = self_info.get("TailscaleIPs")
+    if isinstance(raw_ips, list):
+        for raw_ip in raw_ips:
+            candidate = str(raw_ip).strip()
+            try:
+                addr = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if isinstance(addr, ipaddress.IPv4Address):
+                ipv4 = str(addr)
+                break
+
+    dns_name = str(self_info.get("DNSName") or "").strip().rstrip(".")
+    if not ipv4 and not dns_name:
+        return None
+    return {"ip": ipv4, "dns_name": dns_name}
 
 
 def _is_usable_ipv4(ip_text: str) -> bool:
@@ -144,7 +197,7 @@ def detect_network_interfaces() -> list[dict[str, str]]:
                     }
                 )
 
-    priority = {"Wi-Fi": 0, "Ethernet": 1, "LAN": 2, "VPN/Virtual": 3}
+    priority = {"Wi-Fi": 0, "Ethernet": 1, "Tailscale": 2, "LAN": 3, "VPN/Virtual": 4}
     entries.sort(key=lambda item: (priority.get(item["kind"], 9), item["ip"]))
 
     entries.append(
@@ -255,6 +308,22 @@ def cert_covers_ip(cert_path: Path, ip: str) -> bool:
     return target in san_ips
 
 
+def cert_covers_dns(cert_path: Path, dns_name: str) -> bool:
+    """Return True if the PEM certificate exists and its SAN covers dns_name."""
+    cleaned = dns_name.strip().rstrip(".").lower()
+    if not cleaned or not cert_path.is_file():
+        return False
+
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        san_dns = {name.strip().rstrip(".").lower() for name in san.get_values_for_type(x509.DNSName)}
+    except Exception:
+        return False
+
+    return cleaned in san_dns
+
+
 def _resolve_config_path(base_dir: Path, value: str, default: str) -> Path:
     path = Path(value or default)
     return path if path.is_absolute() else base_dir / path
@@ -265,8 +334,9 @@ def ensure_cert_for_ip(
     config: dict[str, Any],
     target_ip: str,
     python_exe: Path,
+    extra_dns: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """Ensure the TLS cert and key exist and cover target_ip, regenerating if needed."""
+    """Ensure the TLS cert and key exist and cover target_ip (and Tailscale SANs when applicable)."""
     cert_path = _resolve_config_path(
         base_dir, str(config.get("cert_file", "")), "certs/homedesk.pem"
     )
@@ -274,7 +344,43 @@ def ensure_cert_for_ip(
         base_dir, str(config.get("key_file", "")), "certs/homedesk.key"
     )
 
-    cert_ok = cert_path.is_file() and key_path.is_file() and cert_covers_ip(cert_path, target_ip)
+    required_ips: list[str] = []
+    if target_ip and target_ip != "0.0.0.0":
+        required_ips.append(target_ip)
+
+    required_dns: list[str] = []
+    seen_dns: set[str] = set()
+    if extra_dns:
+        for raw_dns in extra_dns:
+            cleaned = str(raw_dns).strip().rstrip(".")
+            if cleaned and cleaned.lower() not in seen_dns:
+                seen_dns.add(cleaned.lower())
+                required_dns.append(cleaned)
+
+    ts_info = detect_tailscale_info()
+    if ts_info:
+        ts_ip = ts_info.get("ip", "")
+        ts_dns = ts_info.get("dns_name", "")
+        bind_host = str(config.get("host", "")).strip()
+        include_tailscale = (
+            target_ip == "0.0.0.0"
+            or bind_host == "0.0.0.0"
+            or (bool(ts_ip) and (target_ip == ts_ip or bind_host == ts_ip))
+        )
+        if include_tailscale:
+            if ts_ip and ts_ip not in required_ips:
+                required_ips.append(ts_ip)
+            if ts_dns and ts_dns.lower() not in seen_dns:
+                seen_dns.add(ts_dns.lower())
+                required_dns.append(ts_dns)
+
+    cert_ok = (
+        cert_path.is_file()
+        and key_path.is_file()
+        and cert_covers_ip(cert_path, target_ip)
+        and all(cert_covers_ip(cert_path, ip) for ip in required_ips)
+        and all(cert_covers_dns(cert_path, dns) for dns in required_dns)
+    )
     if cert_ok:
         return False, f"TLS certificate already covers {target_ip}."
 
@@ -289,9 +395,12 @@ def ensure_cert_for_ip(
         str(cert_path),
         "--key",
         str(key_path),
-        "--ip",
-        target_ip,
     ]
+    for ip in required_ips or [target_ip]:
+        cmd.extend(["--ip", ip])
+    for dns in required_dns:
+        cmd.extend(["--dns", dns])
+
     proc = subprocess.run(
         cmd,
         cwd=str(base_dir),
@@ -522,12 +631,14 @@ class HomeDeskLauncherApp(ctk.CTk):
         self._quitting = False
         self._pin_visible = False
         self._logs_visible = False
+        self._qr_mode = "lan"
         self._qr_ctk_image: ctk.CTkImage | None = None
         self._tray_icon: Any | None = None
         self._tray_thread: threading.Thread | None = None
 
         self.config_data = load_or_init_config(self.base_dir)
         self.interfaces = detect_network_interfaces()
+        self.tailscale_info = detect_tailscale_info()
         self.controller = ServerController(
             base_dir=self.base_dir,
             python_exe=self.python_exe,
@@ -536,7 +647,7 @@ class HomeDeskLauncherApp(ctk.CTk):
         )
 
         self.title("HomeDesk Control Panel")
-        self.geometry("460x690")
+        self.geometry("460x730")
         self.minsize(420, 560)
         self.protocol("WM_DELETE_WINDOW", self._on_close_requested)
 
@@ -635,9 +746,51 @@ class HomeDeskLauncherApp(ctk.CTk):
         )
         self.copy_url_btn.grid(row=1, column=2, padx=(4, 14), pady=4)
 
+        # Remote (Tailscale) URL Row (shown when Tailscale is running)
+        self.remote_frame = ctk.CTkFrame(pair_frame, fg_color="transparent")
+        self.remote_frame.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.remote_frame,
+            text="Remote (Tailscale)",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#93c5fd",
+        ).grid(row=0, column=0, columnspan=3, pady=(2, 2), sticky="w")
+
+        self.remote_url_entry = ctk.CTkEntry(self.remote_frame, state="readonly")
+        self.remote_url_entry.grid(row=1, column=0, padx=(0, 6), pady=2, sticky="ew")
+
+        self.copy_remote_btn = ctk.CTkButton(
+            self.remote_frame,
+            text="Copy Remote",
+            width=96,
+            fg_color="#374151",
+            hover_color="#4b5563",
+            command=self._copy_remote_url,
+        )
+        self.copy_remote_btn.grid(row=1, column=1, padx=(0, 4), pady=2)
+
+        self.qr_toggle_btn = ctk.CTkButton(
+            self.remote_frame,
+            text="QR",
+            width=44,
+            fg_color="#374151",
+            hover_color="#4b5563",
+            command=self._toggle_qr_mode,
+        )
+        self.qr_toggle_btn.grid(row=1, column=2, pady=2)
+
+        self.remote_note_lbl = ctk.CTkLabel(
+            self.remote_frame,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color="#fbbf24",
+        )
+        self.remote_note_lbl.grid(row=2, column=0, columnspan=3, pady=(2, 0), sticky="w")
+
         # PIN Row (editable entry + Save PIN on row 0; secondary actions on row 1)
         pin_row = ctk.CTkFrame(pair_frame, fg_color="transparent")
-        pin_row.grid(row=2, column=0, columnspan=3, padx=14, pady=4, sticky="ew")
+        pin_row.grid(row=3, column=0, columnspan=3, padx=14, pady=4, sticky="ew")
         pin_row.grid_columnconfigure((0, 1, 2), weight=1)
 
         self.pin_entry = ctk.CTkEntry(
@@ -691,11 +844,11 @@ class HomeDeskLauncherApp(ctk.CTk):
             font=ctk.CTkFont(size=11),
             text_color="#fbbf24",
         )
-        self.pin_note_lbl.grid(row=3, column=0, columnspan=3, padx=14, pady=(0, 2), sticky="w")
+        self.pin_note_lbl.grid(row=4, column=0, columnspan=3, padx=14, pady=(0, 2), sticky="w")
 
         # QR Code
         self.qr_label = ctk.CTkLabel(pair_frame, text="", width=180, height=180)
-        self.qr_label.grid(row=4, column=0, columnspan=3, pady=(6, 12))
+        self.qr_label.grid(row=5, column=0, columnspan=3, pady=(6, 12))
 
         # Server Control Buttons
         ctrl_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -788,6 +941,14 @@ class HomeDeskLauncherApp(ctk.CTk):
     def current_url(self) -> str:
         return f"https://{self._display_ip()}:{self._configured_port()}"
 
+    def remote_url(self) -> str | None:
+        if not self.tailscale_info:
+            return None
+        host = self.tailscale_info.get("dns_name") or self.tailscale_info.get("ip")
+        if not host:
+            return None
+        return f"https://{host}:{self._configured_port()}"
+
     def _sync_interface_menu(self) -> None:
         labels = [item["label"] for item in self.interfaces]
         self.iface_menu.configure(values=labels)
@@ -801,6 +962,7 @@ class HomeDeskLauncherApp(ctk.CTk):
 
     def _refresh_interfaces(self) -> None:
         self.interfaces = detect_network_interfaces()
+        self.tailscale_info = detect_tailscale_info()
         self._sync_interface_menu()
         self._refresh_access_display()
         self.append_log("[launcher] Refreshed network interfaces.")
@@ -853,6 +1015,30 @@ class HomeDeskLauncherApp(ctk.CTk):
         url = self.current_url()
         self._set_readonly_entry(self.url_entry, url)
 
+        remote = self.remote_url()
+        if remote and self.tailscale_info:
+            self.remote_frame.grid(row=2, column=0, columnspan=3, padx=14, pady=(2, 4), sticky="ew")
+            self._set_readonly_entry(self.remote_url_entry, remote)
+            host = self._configured_host()
+            ts_ip = self.tailscale_info.get("ip", "")
+            if host not in ("0.0.0.0", ts_ip):
+                self.remote_note_lbl.configure(
+                    text='Select "All Interfaces (0.0.0.0)" or Tailscale to enable remote access'
+                )
+            else:
+                self.remote_note_lbl.configure(text="")
+            qr_url = remote if self._qr_mode == "remote" else url
+            self.qr_toggle_btn.configure(
+                text="LAN" if self._qr_mode == "remote" else "QR",
+                fg_color="#2563eb" if self._qr_mode == "remote" else "#374151",
+                hover_color="#1d4ed8" if self._qr_mode == "remote" else "#4b5563",
+            )
+        else:
+            self._qr_mode = "lan"
+            self.remote_frame.grid_forget()
+            self.remote_note_lbl.configure(text="")
+            qr_url = url
+
         pin = str(self.config_data.get("pin", ""))
         self.pin_entry.configure(state="normal")
         self.pin_entry.delete(0, tk.END)
@@ -860,7 +1046,7 @@ class HomeDeskLauncherApp(ctk.CTk):
         self.pin_entry.configure(show="" if self._pin_visible else "•")
         self.toggle_pin_btn.configure(text="Hide" if self._pin_visible else "Show")
 
-        qr_img = generate_qr_image(url, size=180)
+        qr_img = generate_qr_image(qr_url, size=180)
         self._qr_ctk_image = ctk.CTkImage(
             light_image=qr_img,
             dark_image=qr_img,
@@ -879,6 +1065,18 @@ class HomeDeskLauncherApp(ctk.CTk):
 
     def _copy_url(self) -> None:
         self._copy_to_clipboard(self.current_url(), "URL")
+
+    def _copy_remote_url(self) -> None:
+        remote = self.remote_url()
+        if remote:
+            self._copy_to_clipboard(remote, "Remote URL")
+
+    def _toggle_qr_mode(self) -> None:
+        if not self.remote_url():
+            self._qr_mode = "lan"
+            return
+        self._qr_mode = "remote" if self._qr_mode == "lan" else "lan"
+        self._refresh_access_display()
 
     def _copy_pin(self) -> None:
         self._copy_to_clipboard(str(self.config_data.get("pin", "")), "PIN")

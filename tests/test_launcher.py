@@ -5,16 +5,20 @@ from __future__ import annotations
 import json
 import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
+from cryptography import x509
 from PIL import Image
 
 import launcher
+from scripts import gen_cert
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -31,6 +35,61 @@ class TestLauncherHelpers(unittest.TestCase):
             self.assertIn("kind", item)
         ips = [item["ip"] for item in ifaces]
         self.assertIn("0.0.0.0", ips)
+
+    def test_classify_interface_tailscale(self) -> None:
+        self.assertEqual(launcher._classify_interface("Tailscale"), "Tailscale")
+        self.assertEqual(launcher._classify_interface("Tailscale Tunnel"), "Tailscale")
+
+    def test_detect_tailscale_info_mocked(self) -> None:
+        payload = json.dumps(
+            {
+                "BackendState": "Running",
+                "Self": {
+                    "TailscaleIPs": ["100.116.27.22", "fd7a:115c:a1e0::1"],
+                    "DNSName": "wolfe.tail9afb30.ts.net.",
+                },
+            }
+        )
+        completed = subprocess.CompletedProcess(
+            args=["tailscale", "status", "--json"],
+            returncode=0,
+            stdout=payload,
+            stderr="",
+        )
+        with mock.patch("launcher.subprocess.run", return_value=completed):
+            info = launcher.detect_tailscale_info()
+        self.assertEqual(
+            info,
+            {"ip": "100.116.27.22", "dns_name": "wolfe.tail9afb30.ts.net"},
+        )
+
+        stopped = subprocess.CompletedProcess(
+            args=["tailscale", "status", "--json"],
+            returncode=0,
+            stdout=json.dumps({"BackendState": "Stopped"}),
+            stderr="",
+        )
+        with mock.patch("launcher.subprocess.run", return_value=stopped):
+            self.assertIsNone(launcher.detect_tailscale_info())
+
+    def test_gen_cert_includes_extra_dns_san(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cert_path = tmp_path / "cert.pem"
+            key_path = tmp_path / "key.pem"
+            dns_names, _ = gen_cert.generate_self_signed_cert(
+                cert_path=cert_path,
+                key_path=key_path,
+                extra_ips=["100.116.27.22"],
+                days=30,
+                extra_dns=["wolfe.tail9afb30.ts.net"],
+            )
+            self.assertIn("wolfe.tail9afb30.ts.net", dns_names)
+            cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            san_dns = san.get_values_for_type(x509.DNSName)
+            self.assertIn("localhost", san_dns)
+            self.assertIn("wolfe.tail9afb30.ts.net", san_dns)
 
     def test_load_or_init_and_save_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
