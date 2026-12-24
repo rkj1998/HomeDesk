@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import ssl
 import sys
@@ -150,9 +151,23 @@ def build_rtc_configuration(
 
     return RTCConfiguration(iceServers=rtc_servers), json_servers
 
+_log_handlers: list[logging.Handler] = [logging.StreamHandler()]
+try:
+    _log_handlers.append(
+        RotatingFileHandler(
+            BASE_DIR / "homedesk.log",
+            maxBytes=1_000_000,
+            backupCount=2,
+            encoding="utf-8",
+        )
+    )
+except OSError:
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=_log_handlers,
 )
 logger = logging.getLogger("homedesk")
 

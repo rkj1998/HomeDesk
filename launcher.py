@@ -699,8 +699,8 @@ class HomeDeskLauncherApp(ctk.CTk):
         )
 
         self.title("HomeDesk Control Panel")
-        self.geometry("460x730")
-        self.minsize(420, 560)
+        self.geometry("480x780")
+        self.minsize(440, 680)
         self.protocol("WM_DELETE_WINDOW", self._on_close_requested)
 
         self._build_ui()
