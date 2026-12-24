@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import shutil
 import ssl
 import subprocess
@@ -11,8 +13,12 @@ import tempfile
 import time
 import unittest
 import urllib.request
+import uuid
 from pathlib import Path
 from unittest import mock
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 from cryptography import x509
 from PIL import Image
@@ -182,6 +188,29 @@ class TestLauncherHelpers(unittest.TestCase):
         self.assertEqual(icon_off.size, (64, 64))
         self.assertNotEqual(icon_on.tobytes(), icon_off.tobytes())
 
+    def test_acquire_single_instance_mutex(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows mutex test")
+        mutex_name = f"Local\\HomeDeskLauncherTest_{uuid.uuid4().hex}"
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        first_ok, first_handle = launcher.acquire_single_instance_mutex(mutex_name)
+        try:
+            self.assertTrue(first_ok)
+            self.assertTrue(first_handle)
+
+            second_ok, second_handle = launcher.acquire_single_instance_mutex(mutex_name)
+            try:
+                self.assertFalse(second_ok)
+            finally:
+                if second_handle:
+                    kernel32.CloseHandle(second_handle)
+        finally:
+            if first_handle:
+                kernel32.CloseHandle(first_handle)
+
 
 class TestLauncherGUI(unittest.TestCase):
     def test_app_renders_and_toggles_cleanly(self) -> None:
@@ -243,6 +272,40 @@ class TestLauncherGUI(unittest.TestCase):
                 self.assertEqual(app.config_data["pin"], "Custom!2026")
                 reloaded = launcher.load_or_init_config(tmp_path)
                 self.assertEqual(reloaded["pin"], "Custom!2026")
+            finally:
+                app._quit_app()
+
+    def test_port_in_use_log_detection_updates_badge_and_expands_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shutil.copy2(BASE_DIR / "config.example.json", tmp_path / "config.example.json")
+
+            app = launcher.HomeDeskLauncherApp(base_dir=tmp_path, enable_tray=False)
+            try:
+                app.update_idletasks()
+                port = app._configured_port()
+                self.assertFalse(app._logs_visible)
+                self.assertFalse(app._port_in_use_error)
+
+                app.append_log(
+                    "ERROR: [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8443)"
+                )
+                app.update_idletasks()
+
+                self.assertTrue(app._port_in_use_error)
+                self.assertTrue(app._logs_visible)
+                expected_badge = f"● Port {port} already in use"
+                self.assertEqual(app.status_badge.cget("text"), expected_badge)
+                self.assertEqual(app.status_badge.cget("text_color"), "#f87171")
+
+                # Preserved when _update_status_ui(False) runs as server.py exits.
+                app._update_status_ui(False)
+                self.assertEqual(app.status_badge.cget("text"), expected_badge)
+                self.assertEqual(app.status_badge.cget("text_color"), "#f87171")
+
+                # Cleared when server successfully transitions to running.
+                app._update_status_ui(True)
+                self.assertFalse(app._port_in_use_error)
             finally:
                 app._quit_app()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import ipaddress
 import json
 import os
@@ -13,6 +14,9 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from typing import Any, Callable
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 import customtkinter as ctk
 import psutil
@@ -29,6 +33,53 @@ BASE_DIR = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 DEFAULT_PORT = 8443
 ALL_INTERFACES_LABEL = "All Interfaces (0.0.0.0)"
+ERROR_ALREADY_EXISTS = 183
+SW_RESTORE = 9
+
+
+def acquire_single_instance_mutex(
+    name: str = "Local\\HomeDeskLauncherSingleInstance",
+) -> tuple[bool, Any]:
+    """Acquire a named Windows mutex to prevent duplicate launcher instances."""
+    if os.name != "nt":
+        return True, None
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, False, name)
+    last_error = ctypes.get_last_error()
+    if not handle:
+        return False, None
+    if last_error == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return False, None
+    return True, handle
+
+
+def _focus_existing_window(title: str = "HomeDesk Control Panel") -> bool:
+    """Restore and focus an existing launcher window by title."""
+    if os.name != "nt":
+        return False
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    hwnd = user32.FindWindowW(None, title)
+    if not hwnd:
+        return False
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.SetForegroundWindow(hwnd)
+    return True
 
 _VPN_KEYWORDS = (
     "vpn",
@@ -631,6 +682,7 @@ class HomeDeskLauncherApp(ctk.CTk):
         self._quitting = False
         self._pin_visible = False
         self._logs_visible = False
+        self._port_in_use_error = False
         self._qr_mode = "lan"
         self._qr_ctk_image: ctk.CTkImage | None = None
         self._tray_icon: Any | None = None
@@ -1150,6 +1202,15 @@ class HomeDeskLauncherApp(ctk.CTk):
         self.log_box.insert(tk.END, f"{line}\n")
         self.log_box.see(tk.END)
         self.log_box.configure(state="disabled")
+        lower = line.lower()
+        if "10048" in lower or "address already in use" in lower:
+            self._port_in_use_error = True
+            self.status_badge.configure(
+                text=f"● Port {self._configured_port()} already in use",
+                text_color="#f87171",
+            )
+            if not self._logs_visible:
+                self._toggle_logs()
 
     def _on_server_log_threadsafe(self, line: str) -> None:
         if self._quitting:
@@ -1171,6 +1232,7 @@ class HomeDeskLauncherApp(ctk.CTk):
         if not self.winfo_exists():
             return
         if running:
+            self._port_in_use_error = False
             self.status_badge.configure(
                 text=f"● Running — {self.current_url()}",
                 text_color="#22c55e",
@@ -1179,10 +1241,16 @@ class HomeDeskLauncherApp(ctk.CTk):
             self.stop_btn.configure(state="normal")
             self.restart_btn.configure(state="normal")
         else:
-            self.status_badge.configure(
-                text="● Stopped",
-                text_color="#9ca3af",
-            )
+            if self._port_in_use_error:
+                self.status_badge.configure(
+                    text=f"● Port {self._configured_port()} already in use",
+                    text_color="#f87171",
+                )
+            else:
+                self.status_badge.configure(
+                    text="● Stopped",
+                    text_color="#9ca3af",
+                )
             self.start_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
             self.restart_btn.configure(state="normal")
@@ -1195,6 +1263,7 @@ class HomeDeskLauncherApp(ctk.CTk):
                 pass
 
     def _prepare_cert_and_start(self, restart: bool = False) -> None:
+        self._port_in_use_error = False
         self._on_port_changed()
         target_ip = self._display_ip()
         config_snapshot = dict(self.config_data)
@@ -1308,9 +1377,20 @@ class HomeDeskLauncherApp(ctk.CTk):
 
 
 def main() -> int:
-    app = HomeDeskLauncherApp()
-    app.mainloop()
-    return 0
+    acquired, mutex_handle = acquire_single_instance_mutex()
+    if not acquired:
+        _focus_existing_window()
+        return 0
+    try:
+        app = HomeDeskLauncherApp()
+        app.mainloop()
+        return 0
+    finally:
+        if os.name == "nt" and mutex_handle:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle(mutex_handle)
 
 
 if __name__ == "__main__":
