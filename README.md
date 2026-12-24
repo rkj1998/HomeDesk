@@ -109,6 +109,34 @@ To access HomeDesk securely from outside your home network without opening route
 4. Set Windows **Sleep** to **Never** in Power Settings (on AC power) so the PC stays reachable while you are away.
 5. **Windows Lock Screen note**: Screen capture (`dxcam`) cannot capture the Windows secure desktop (Lock Screen / UAC prompts). Keep the PC unlocked when unattended remote access is needed, or use Windows' built-in sign-in only after connecting via a secondary method if the session locks.
 
+## Public Internet Access (Port Forwarding + DuckDNS)
+
+If you want to reach HomeDesk directly from any browser over the internet without installing Tailscale on client devices:
+
+1. **Set a strong PIN (12+ characters)** in `config.local.json` (or via the launcher). HomeDesk includes built-in brute-force protection: **5 failed PIN attempts within 5 minutes trigger a 15-minute per-IP lockout** (`429` / WS close code `4429`).
+2. **Set up DuckDNS** (free dynamic DNS):
+   - Create a subdomain at [duckdns.org](https://www.duckdns.org/) and copy your token.
+   - Add them to `config.local.json` under `"duckdns": { "domain": "<subdomain>", "token": "<token>" }` (never commit `config.local.json`).
+   - Run the updater to point your subdomain at your public IP (add `--loop 300` to keep it updated):
+     ```powershell
+     venv\Scripts\python.exe scripts/duckdns_update.py
+     ```
+   - Regenerate the TLS certificate so `<subdomain>.duckdns.org` is automatically included in its SANs:
+     ```powershell
+     venv\Scripts\python.exe scripts/gen_cert.py
+     ```
+3. **Open Windows Firewall** by running the helper script in an **Administrator PowerShell**:
+   ```powershell
+   .\scripts\setup_firewall.ps1
+   ```
+   (Use `-Port <PORT>` if you changed the default `8443`, or `-Remove` to delete the rules.)
+4. **Forward TCP `8443`** on your home router to your PC's LAN IPv4 address. Reserve a static LAN IP for the PC in your router's **DHCP reservation** settings so the forward stays valid after reboots.
+5. **Connect from any browser** at:
+   ```
+   https://<subdomain>.duckdns.org:8443
+   ```
+   HomeDesk configures public STUN servers (`ice_servers` in `config.example.json`) automatically for WebRTC NAT traversal; you can also add a TURN relay server with `username` and `credential` if needed on restrictive networks.
+
 ## Windows Firewall
 
 To allow connections from laptops, iPads, or phones on your home network, configure Windows Defender Firewall for the **Private** network profile:

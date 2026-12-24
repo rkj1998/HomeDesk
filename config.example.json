@@ -8,5 +8,18 @@
   "fps": 60,
   "max_width": 2560,
   "max_height": 1440,
-  "monitor_index": 0
+  "monitor_index": 0,
+  "ice_servers": [
+    {
+      "urls": [
+        "stun:stun.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478"
+      ]
+    }
+  ],
+  "public_domain": "",
+  "duckdns": {
+    "domain": "",
+    "token": ""
+  }
 }

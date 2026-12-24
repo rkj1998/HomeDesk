@@ -64,6 +64,7 @@
   let pc = null;
   let inputChannel = null;
   let pendingCandidates = [];
+  let activeIceServers = [];
   let activePin = "";
   let intentionalDisconnect = false;
   let hudVisible = true;
@@ -584,7 +585,7 @@
     cleanupPeer();
     setStatus("Negotiating…", "connecting");
 
-    pc = new RTCPeerConnection({ iceServers: [] });
+    pc = new RTCPeerConnection({ iceServers: activeIceServers });
     inputChannel = pc.createDataChannel("input", { ordered: true });
 
     inputChannel.onopen = () => {
@@ -720,6 +721,7 @@
       }
 
       if (payload.type === "auth_ok") {
+        activeIceServers = Array.isArray(payload.iceServers) ? payload.iceServers : [];
         try {
           await startWebRTC();
         } catch (err) {
@@ -793,6 +795,9 @@
       if (event.code === 4401) {
         setStatus("Unauthorized", "error");
         showLoginModal("Invalid PIN. Please try again.");
+      } else if (event.code === 4429) {
+        setStatus("Locked out", "error");
+        showLoginModal("Too many failed PIN attempts. Wait 15 minutes and try again.");
       } else if (intentionalDisconnect) {
         setStatus("Disconnected");
         showLoginModal();

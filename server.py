@@ -6,13 +6,21 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import ssl
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
-from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc import (
+    RTCConfiguration,
+    RTCIceServer,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
 from aiortc.sdp import candidate_from_sdp
 
 from capture import ScreenVideoTrack
@@ -28,6 +36,119 @@ CONFIG_CANDIDATES = (
 DEFAULT_PIN = "CHANGE_ME_123456"
 AUTH_TIMEOUT_SECONDS = 10.0
 ICE_GATHER_TIMEOUT_SECONDS = 5.0
+DEFAULT_ICE_SERVERS: list[dict[str, Any]] = [
+    {
+        "urls": [
+            "stun:stun.l.google.com:19302",
+            "stun:stun.cloudflare.com:3478",
+        ]
+    }
+]
+
+
+class AuthRateLimiter:
+    """Sliding-window per-IP authentication brute-force rate limiter."""
+
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_seconds: float = 300.0,
+        lockout_seconds: float = 900.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self.lockout_seconds = max(1.0, float(lockout_seconds))
+        self._clock = clock
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def is_locked(self, ip: str) -> tuple[bool, int]:
+        """Return (locked, retry_after_seconds) for the given IP."""
+        now = self._clock()
+        locked_until = self._locked_until.get(ip)
+        if locked_until is not None:
+            remaining = locked_until - now
+            if remaining > 0:
+                return True, max(1, int(math.ceil(remaining)))
+            self._locked_until.pop(ip, None)
+            self._failures.pop(ip, None)
+        return False, 0
+
+    def record_failure(self, ip: str) -> tuple[bool, int]:
+        """Record a failed auth attempt and return (now_locked, retry_after_seconds)."""
+        locked, retry_after = self.is_locked(ip)
+        if locked:
+            return True, retry_after
+
+        now = self._clock()
+        cutoff = now - self.window_seconds
+        recent = [ts for ts in self._failures.get(ip, []) if ts > cutoff]
+        recent.append(now)
+
+        if len(recent) >= self.max_failures:
+            self._locked_until[ip] = now + self.lockout_seconds
+            self._failures.pop(ip, None)
+            return True, max(1, int(math.ceil(self.lockout_seconds)))
+
+        self._failures[ip] = recent
+        return False, 0
+
+    def record_success(self, ip: str) -> None:
+        """Clear recorded failures and any lockout for the given IP."""
+        self._failures.pop(ip, None)
+        self._locked_until.pop(ip, None)
+
+
+def build_rtc_configuration(
+    config: dict[str, Any],
+) -> tuple[RTCConfiguration, list[dict[str, Any]]]:
+    """Parse config['ice_servers'] into (RTCConfiguration, browser_ice_servers_json)."""
+    if "ice_servers" not in config or config["ice_servers"] is None:
+        raw_servers = DEFAULT_ICE_SERVERS
+    else:
+        raw_servers = config["ice_servers"]
+        if not isinstance(raw_servers, list):
+            raise ValueError("Configuration 'ice_servers' must be a list.")
+
+    rtc_servers: list[RTCIceServer] = []
+    json_servers: list[dict[str, Any]] = []
+
+    for entry in raw_servers:
+        if not isinstance(entry, dict):
+            raise ValueError("Each entry in 'ice_servers' must be a JSON object.")
+
+        raw_urls = entry.get("urls")
+        if isinstance(raw_urls, str):
+            cleaned_url = raw_urls.strip()
+            if not cleaned_url:
+                continue
+            urls_value: str | list[str] = cleaned_url
+        elif isinstance(raw_urls, list):
+            cleaned_urls = [str(u).strip() for u in raw_urls if isinstance(u, str) and u.strip()]
+            if not cleaned_urls:
+                continue
+            urls_value = cleaned_urls
+        else:
+            raise ValueError("Each 'ice_servers' entry must define 'urls' as a string or list of strings.")
+
+        username_raw = entry.get("username")
+        credential_raw = entry.get("credential")
+        username = str(username_raw) if username_raw is not None and str(username_raw) != "" else None
+        credential = str(credential_raw) if credential_raw is not None and str(credential_raw) != "" else None
+
+        json_entry: dict[str, Any] = {"urls": urls_value}
+        if username is not None:
+            json_entry["username"] = username
+        if credential is not None:
+            json_entry["credential"] = credential
+
+        rtc_servers.append(
+            RTCIceServer(urls=urls_value, username=username, credential=credential)
+        )
+        json_servers.append(json_entry)
+
+    return RTCConfiguration(iceServers=rtc_servers), json_servers
 
 logging.basicConfig(
     level=logging.INFO,
@@ -240,13 +361,33 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     config: dict[str, Any] = request.app["config"]
     pcs: dict[RTCPeerConnection, ScreenVideoTrack | None] = request.app["pcs"]
     input_injector: WinInputInjector | None = request.app.get("input_injector")
+    rate_limiter: AuthRateLimiter = request.app["rate_limiter"]
+    rtc_config, ice_servers_json = build_rtc_configuration(config)
+    remote_ip = request.remote or "unknown"
 
-    # If ?pin=... query param is supplied, reject immediately with HTTP 401 on mismatch.
+    # If ?pin=... query param is supplied, check lockout and reject immediately on mismatch.
     if "pin" in request.query:
+        locked, retry_after = rate_limiter.is_locked(remote_ip)
+        if locked:
+            logger.warning("Rejected locked WS query auth from %s (%ds remaining)", remote_ip, retry_after)
+            return web.json_response(
+                {"error": "Too many failed attempts", "retry_after": retry_after},
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
         supplied_pin = request.query["pin"]
         if not verify_pin(supplied_pin, expected_pin):
-            logger.warning("Rejected WS connection from %s (invalid query PIN)", request.remote)
+            now_locked, retry_after = rate_limiter.record_failure(remote_ip)
+            if now_locked:
+                logger.warning("Locked out %s after invalid query PIN (%ds)", remote_ip, retry_after)
+                return web.json_response(
+                    {"error": "Too many failed attempts", "retry_after": retry_after},
+                    status=429,
+                    headers={"Retry-After": str(retry_after)},
+                )
+            logger.warning("Rejected WS connection from %s (invalid query PIN)", remote_ip)
             return web.json_response({"error": "Unauthorized"}, status=401)
+        rate_limiter.record_success(remote_ip)
         pre_authenticated = True
     else:
         pre_authenticated = False
@@ -255,34 +396,59 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     await ws.prepare(request)
 
     if not pre_authenticated:
+        locked, retry_after = rate_limiter.is_locked(remote_ip)
+        if locked:
+            logger.warning("Closing locked WS from %s (%ds remaining)", remote_ip, retry_after)
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "message": f"Too many failed attempts. Try again in {retry_after}s.",
+                }
+            )
+            await ws.close(code=4429, message=b"Too many failed attempts")
+            return ws
+
         try:
             msg = await asyncio.wait_for(ws.receive(), timeout=AUTH_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            logger.warning("Closing WS from %s (auth timeout)", request.remote)
+            logger.warning("Closing WS from %s (auth timeout)", remote_ip)
             await ws.close(code=4401, message=b"Authentication timeout")
             return ws
 
         if msg.type != WSMsgType.TEXT:
-            logger.warning("Closing WS from %s (missing auth frame)", request.remote)
+            logger.warning("Closing WS from %s (missing auth frame)", remote_ip)
             await ws.close(code=4401, message=b"Missing auth frame")
             return ws
 
         try:
             payload = json.loads(msg.data)
         except json.JSONDecodeError:
-            logger.warning("Closing WS from %s (invalid auth JSON)", request.remote)
+            logger.warning("Closing WS from %s (invalid auth JSON)", remote_ip)
             await ws.close(code=4401, message=b"Invalid auth frame")
             return ws
 
         supplied_pin = payload.get("pin") if isinstance(payload, dict) else None
         msg_type = payload.get("type") if isinstance(payload, dict) else None
         if msg_type != "auth" or not isinstance(supplied_pin, str) or not verify_pin(supplied_pin, expected_pin):
-            logger.warning("Closing WS from %s (invalid auth PIN)", request.remote)
+            now_locked, retry_after = rate_limiter.record_failure(remote_ip)
+            if now_locked:
+                logger.warning("Locked out %s after invalid auth PIN (%ds)", remote_ip, retry_after)
+                await ws.send_json(
+                    {
+                        "type": "error",
+                        "message": f"Too many failed attempts. Try again in {retry_after}s.",
+                    }
+                )
+                await ws.close(code=4429, message=b"Too many failed attempts")
+                return ws
+            logger.warning("Closing WS from %s (invalid auth PIN)", remote_ip)
             await ws.close(code=4401, message=b"Unauthorized")
             return ws
 
-    logger.info("WS client authenticated from %s", request.remote)
-    await ws.send_json({"type": "auth_ok"})
+        rate_limiter.record_success(remote_ip)
+
+    logger.info("WS client authenticated from %s", remote_ip)
+    await ws.send_json({"type": "auth_ok", "iceServers": ice_servers_json})
 
     pc: RTCPeerConnection | None = None
     video_track: ScreenVideoTrack | None = None
@@ -333,7 +499,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
                         await ws.send_json({"type": "error", "message": f"Capture error: {exc}"})
                         continue
 
-                    current_pc = RTCPeerConnection()
+                    current_pc = RTCPeerConnection(configuration=rtc_config)
                     current_track = video_track
                     pc = current_pc
                     pcs[current_pc] = current_track
@@ -424,6 +590,15 @@ def create_app(config: dict[str, Any]) -> web.Application:
     app["config"] = config
     app["pin"] = pin
     app["pcs"] = {}
+    rl_cfg = config.get("auth_rate_limit")
+    if isinstance(rl_cfg, dict):
+        app["rate_limiter"] = AuthRateLimiter(
+            max_failures=int(rl_cfg.get("max_failures", 5)),
+            window_seconds=float(rl_cfg.get("window_seconds", 300)),
+            lockout_seconds=float(rl_cfg.get("lockout_seconds", 900)),
+        )
+    else:
+        app["rate_limiter"] = AuthRateLimiter()
     try:
         app["input_injector"] = WinInputInjector()
     except Exception as exc:

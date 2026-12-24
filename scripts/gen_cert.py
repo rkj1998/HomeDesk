@@ -84,6 +84,38 @@ def detect_tailscale_dns_name() -> str | None:
     return dns_name or None
 
 
+def detect_configured_public_domains(base_dir: Path) -> list[str]:
+    """Read public_domain and duckdns.domain from config.local.json if present."""
+    config_path = base_dir / "config.local.json"
+    if not config_path.is_file():
+        return []
+
+    try:
+        with config_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+
+    if not isinstance(data, dict):
+        return []
+
+    domains: list[str] = []
+    public_domain = str(data.get("public_domain") or "").strip().rstrip(".")
+    if public_domain:
+        domains.append(public_domain)
+
+    duckdns = data.get("duckdns")
+    if isinstance(duckdns, dict):
+        raw_duck = str(duckdns.get("domain") or "").strip().rstrip(".")
+        if raw_duck:
+            if "." not in raw_duck:
+                domains.append(f"{raw_duck}.duckdns.org")
+            else:
+                domains.append(raw_duck)
+
+    return domains
+
+
 def generate_self_signed_cert(
     cert_path: Path,
     key_path: Path,
@@ -109,6 +141,7 @@ def generate_self_signed_cert(
     dns_candidates: list[str] = []
     if extra_dns:
         dns_candidates.extend(extra_dns)
+    dns_candidates.extend(detect_configured_public_domains(Path(__file__).resolve().parent.parent))
     ts_dns = detect_tailscale_dns_name()
     if ts_dns:
         dns_candidates.append(ts_dns)
