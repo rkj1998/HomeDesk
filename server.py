@@ -593,7 +593,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         if cleanup_tasks:
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
-    logger.info("WS client disconnected from %s", request.remote)
+    logger.info("WS client disconnected from %s (close_code=%s)", request.remote, ws.close_code)
     return ws
 
 

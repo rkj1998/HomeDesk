@@ -267,7 +267,7 @@ class ScreenVideoTrack(VideoStreamTrack):
             if wait > 0:
                 await asyncio.sleep(wait)
             else:
-                await asyncio.sleep(0)
+                await asyncio.sleep(0.003)
             now = time.monotonic()
 
         if self._stopped or self.readyState != "live":

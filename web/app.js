@@ -417,13 +417,32 @@
     };
   }
 
+  function isPrivateLanHostname(hostname) {
+    const host = (hostname || "").toLowerCase();
+    if (!host || host === "localhost" || host === "::1" || host === "[::1]" || host.endsWith(".local")) {
+      return true;
+    }
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!ipv4) {
+      return false;
+    }
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31)
+    );
+  }
+
   function applySmartDefaultQuality() {
     if (userSelectedQuality || !qualitySelect) return;
     const isMobile =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(pointer: coarse)").matches;
     const host = (location.hostname || "").toLowerCase();
-    const isRemote = host.endsWith(".duckdns.org") || host.endsWith(".ts.net");
+    const isRemote = !isPrivateLanHostname(host);
 
     let preset = "2560x1440@60";
     if (isRemote && isMobile) {
@@ -794,14 +813,17 @@
     connectBtn.disabled = true;
     pinInput.disabled = true;
 
-    ws = new WebSocket(url);
+    const socket = new WebSocket(url);
+    ws = socket;
     updateControls();
 
-    ws.addEventListener("open", () => {
+    socket.addEventListener("open", () => {
+      if (ws !== socket) return;
       sendJson({ type: "auth", pin });
     });
 
-    ws.addEventListener("message", async (event) => {
+    socket.addEventListener("message", async (event) => {
+      if (ws !== socket) return;
       let payload;
       try {
         payload = JSON.parse(event.data);
@@ -875,7 +897,8 @@
       }
     });
 
-    ws.addEventListener("close", (event) => {
+    socket.addEventListener("close", (event) => {
+      if (ws !== socket) return;
       ws = null;
       cleanupPeer();
       connectBtn.disabled = false;
@@ -897,7 +920,8 @@
       updateControls();
     });
 
-    ws.addEventListener("error", () => {
+    socket.addEventListener("error", () => {
+      if (ws !== socket) return;
       setStatus("Connection error", "error");
       setLoginError("Could not reach HomeDesk server. Check HTTPS certificate & network.");
       connectBtn.disabled = false;
